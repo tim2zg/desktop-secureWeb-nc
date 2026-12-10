@@ -1,0 +1,38 @@
+name: Read Windows packaging error
+on:
+  push:
+    branches: [ci/read-windows-package]
+permissions:
+  actions: read
+jobs:
+  package-error:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Read and redact the packaging failure
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import os, re, subprocess
+          cmd = ["gh", "api", "repos/tim2zg/desktop-secureWeb-nc/actions/jobs/149556082600/logs"]
+          result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+          if result.returncode:
+              raise SystemExit("Could not read packaging log (gh exit %d)" % result.returncode)
+          raw = result.stdout.decode("utf-8-sig", errors="replace")
+          raw = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", raw)
+          lines = raw.splitlines()
+          actual = [i for i, line in enumerate(lines) if "Expected one Nextcloud installer" in line]
+          if actual:
+              lines = lines[actual[0]:]
+          matches = []
+          for line in lines:
+              if re.search(r"(?i)(not found|not recognized|does not exist|cannot|can't|failed|error|exception|requires|missing|unexpected|expected one|checksum mismatch|traceback|makeNSIS|critical|fatal)", line):
+                  if re.search(r"^.{21,36}\s*(if|throw|#|[$])\b|Authorization|Bearer |GH_TOKEN", line, re.I):
+                      continue
+                  safe = re.sub(r"https?://\S+|[A-Za-z0-9_-]{40,}", "[redacted]", line)
+                  safe = safe.replace("%", "%25").replace("\r", "").strip()
+                  matches.append(safe[:320])
+          for line in matches[-28:]:
+              print("::notice title=Windows packaging::"+line)
+          if not matches:
+              print("::notice::No matching errors found in the job log.")
