@@ -120,6 +120,7 @@ jobs:
         env:
           SECUREWEB_HELPER_SHA256: ${{ steps.stage-secureweb.outputs.sha256 }}
         run: |
+          if ! command -v dbus-run-session >/dev/null; then dnf install -y dbus-daemon; fi
           appimage="$PWD/nextcloud-secureweb-linux-x86_64.AppImage"
           scratch="$(mktemp -d)"
           trap 'rm -rf -- "$scratch"' EXIT
@@ -130,8 +131,8 @@ jobs:
           test -x "$helper"
           printf '%s  %s\n' "$SECUREWEB_HELPER_SHA256" "$helper" | sha256sum --check --strict
           test -f squashfs-root/usr/plugins/platforms/libqoffscreen.so
-          if ! version_output="$(QT_QPA_PLATFORM=offscreen APPDIR="$PWD/squashfs-root" \
-            timeout 30s ./squashfs-root/AppRun --version 2>&1)"; then
+          if ! version_output="$(QT_QPA_PLATFORM=offscreen LC_ALL=C.UTF-8 APPDIR="$PWD/squashfs-root" \
+            timeout 30s dbus-run-session -- ./squashfs-root/AppRun --version 2>&1)"; then
             errors="$(sed -E 's#https?://[^[:space:]]+#[url]#g' <<< "$version_output" | tail -n 10 | cut -c1-450)"
             errors="${errors//%/%25}"
             errors="${errors//$'\r'/%0D}"
