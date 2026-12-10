@@ -163,4 +163,5 @@ jobs:
         \ $($_.InvocationInfo.PositionMessage)) | ForEach-Object { \"$_\" }) -join \"`n\") -replace 'https?://\\S+',\
         \ '[url]'\n$diagnostic = $diagnostic.Substring(0, [Math]::Min(3200,$diagnostic.Length))\n$diagnostic = $diagnostic.Replace('%','%25').Replace(\"\
         `r\",'%0D').Replace(\"`n\",'%0A')\nWrite-Host \"::error title=Windows packaging diagnostic::$diagnostic\"\nexit\
-        \ 1\n}\n"
+        \ 1\n}\nWrite-Host \"::notice title=Installer verified::Extracted client and matching helper found side by side.\
+        \ Packaged helper started and reported expected usage.\"\nexit 0\n"
