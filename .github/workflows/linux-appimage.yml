@@ -76,12 +76,27 @@ jobs:
 
       - name: Configure, compile and package
         id: build-appimage
+        shell: bash
         env:
           PR_ID: ${{ github.event.number }}
         run: |
+          build_log="$(mktemp)"
+          trap 'rm -f -- "$build_log"' EXIT
+          set +e
           BUILDNR="$GITHUB_RUN_ID" VERSION_SUFFIX="${GITHUB_HEAD_REF:-secureweb}" \
             BUILD_UPDATER=ON DESKTOP_CLIENT_ROOT="$PWD" EXECUTABLE_NAME=nextcloud \
-            QT_BASE_DIR=/root/linux-gcc-x86_64 bash ./admin/linux/build-appimage.sh
+            QT_BASE_DIR=/root/linux-gcc-x86_64 bash ./admin/linux/build-appimage.sh 2>&1 | tee "$build_log"
+          status="${PIPESTATUS[0]}"
+          set -e
+          if [[ "$status" != 0 ]]; then
+            errors="$(grep -Ei 'error:|CMake Error|No space left|cannot stat|failed to|FAILED:' "$build_log" |
+              sed -E 's#https?://[^[:space:]]+#[url]#g' | tail -n 12 | cut -c1-450)"
+            errors="${errors//%/%25}"
+            errors="${errors//$'\r'/%0D}"
+            errors="${errors//$'\n'/%0A}"
+            printf '::error title=AppImage build failed::%s\n' "${errors:-See the AppImage build log.}"
+          fi
+          exit "$status"
 
       - name: Upload pull request AppImage
         if: github.event_name == 'pull_request'
