@@ -14,10 +14,12 @@ jobs:
         shell: python
         run: |
           import os, re, subprocess
-          cmd = ["gh", "api", "repos/tim2zg/desktop-secureWeb-nc/actions/jobs/149556082600/logs"]
+          cmd = ["gh", "run", "view", "48659416560", "--log-failed", "--repo", "tim2zg/desktop-secureWeb-nc", "--job", "149556082600"]
           result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
           if result.returncode:
-              raise SystemExit("Could not read packaging log (gh exit %d)" % result.returncode)
+              detail = re.sub(r"https?://\S+|[A-Za-z0-9_-]{35,}", "[redacted]", result.stderr.decode(errors="replace")).strip()
+              print("::error title=Log reader::" + detail.replace("%", "%25").replace("\n", " ")[:360])
+              raise SystemExit(result.returncode)
           raw = result.stdout.decode("utf-8-sig", errors="replace")
           raw = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", raw)
           lines = raw.splitlines()
