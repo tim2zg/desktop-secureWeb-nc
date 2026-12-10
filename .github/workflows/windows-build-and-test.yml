@@ -2,17 +2,20 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 name: Windows Build and Test
 on:
-  push:
-    branches: [master]
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review, closed]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      package:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: nextcloud-windows-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -29,6 +32,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -109,7 +113,30 @@ jobs:
         shell: pwsh
         run: |
           echo "${{ github.workspace }}\${{ env.CRAFT_TARGET }}\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-   
+
+      - name: Stage the pinned SecureWeb helper
+        if: inputs.package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $pin = Get-Content -LiteralPath '.secureweb-desktop-helper' -Raw | ConvertFrom-Json
+          if ($pin.tag -notmatch '^[a-zA-Z0-9][a-zA-Z0-9._-]*$' -or
+              $pin.source -notmatch '^[a-fA-F0-9]{40}$' -or
+              $pin.windows_sha256 -notmatch '^[a-fA-F0-9]{64}$') {
+              throw 'The SecureWeb helper pin is invalid'
+          }
+          $transportDir = Join-Path $env:GITHUB_WORKSPACE 'secureweb-bin'
+          New-Item -ItemType Directory -Path $transportDir -Force | Out-Null
+          gh release download $pin.tag --repo $env:GITHUB_REPOSITORY --dir $transportDir --pattern 'secureweb-desktop-transport.exe' --pattern 'secureweb-core-revision.txt'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $revision = (Get-Content -LiteralPath (Join-Path $transportDir 'secureweb-core-revision.txt') -Raw).Trim()
+          if ($revision -ne $pin.source) { throw 'SecureWeb helper source revision mismatch' }
+          $binary = Join-Path $transportDir 'secureweb-desktop-transport.exe'
+          if ((Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash -ne $pin.windows_sha256) {
+              throw 'SecureWeb helper download checksum mismatch'
+          }
+
       - name: Compile
         shell: pwsh
         run: |
@@ -141,3 +168,75 @@ jobs:
               exit $parallelExitCode
           }
           exit $serialExitCode
+
+      - name: Package and verify the Windows installer
+        if: inputs.package
+        shell: pwsh
+        run: |
+          $helper = Join-Path $env:GITHUB_WORKSPACE 'secureweb-bin/secureweb-desktop-transport.exe'
+          $helperHash = (Get-FileHash -LiteralPath $helper -Algorithm SHA256).Hash
+
+          # Keep the staged helper in the installer and fix the blueprint's missing os import.
+          $blueprintDir = Join-Path $env:CRAFT_TARGET 'etc/blueprints/locations/craft-blueprints-nextcloud/nextcloud-client'
+          $blueprint = Join-Path $blueprintDir 'nextcloud-client.py'
+          $source = Get-Content -LiteralPath $blueprint -Raw
+          if ($source -notmatch '(?m)^import os\s*$') {
+              if ($source -notmatch '(?m)^import info\s*$') { throw 'Unexpected Nextcloud packaging blueprint' }
+              $source = $source -replace '(?m)^import info', "import os`nimport info"
+              Set-Content -LiteralPath $blueprint -Value $source -NoNewline
+          }
+          $blacklist = Join-Path $blueprintDir 'blacklist.txt'
+          $originalRule = 'bin/(?!(nextcloud|nextcloudcmd|QtWebEngineProcess)).*\.exe'
+          $helperRule = 'bin/(?!(nextcloud|nextcloudcmd|QtWebEngineProcess|secureweb-desktop-transport)).*\.exe'
+          $rules = Get-Content -LiteralPath $blacklist -Raw
+          if (!$rules.Contains($originalRule) -and !$rules.Contains($helperRule)) {
+              throw 'Unexpected executable exclusions in the Nextcloud packaging blueprint'
+          }
+          Set-Content -LiteralPath $blacklist -Value $rules.Replace($originalRule, $helperRule) -NoNewline
+
+          python "$env:CRAFT_MASTER_LOCATION/CraftMaster.py" --config "$env:CRAFT_MASTER_CONFIG" --target $env:CRAFT_TARGET -c --package nextcloud-client
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $installers = @(Get-ChildItem (Join-Path $env:CRAFT_TARGET 'tmp') -Recurse -File -Filter 'nextcloud-client-*.exe')
+          if ($installers.Count -ne 1) {
+              throw "Expected one Nextcloud installer, found $($installers.Count)"
+          }
+          $installer = $installers[0]
+          $unpacked = Join-Path $env:RUNNER_TEMP 'nextcloud-installer-content'
+          & 7z.exe x $installer.FullName "-o$unpacked" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Could not extract the Nextcloud installer' }
+          # Craft's NSIS installer can store the application in an embedded .7z payload.
+          foreach ($payload in @(Get-ChildItem $unpacked -Recurse -File -Filter '*.7z')) {
+              & 7z.exe x $payload.FullName "-o$($payload.FullName)-contents" -y | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw 'Could not extract the Nextcloud installer payload' }
+          }
+          $apps = @(Get-ChildItem $unpacked -Recurse -File -Filter 'nextcloud.exe')
+          if ($apps.Count -eq 0) { throw 'The Nextcloud executable is missing from the installer' }
+          foreach ($app in $apps) {
+              $bundled = Join-Path $app.DirectoryName 'secureweb-desktop-transport.exe'
+              if (!(Test-Path -LiteralPath $bundled -PathType Leaf)) {
+                  throw 'The installer does not place the SecureWeb transport beside Nextcloud'
+              }
+              if ((Get-FileHash -LiteralPath $bundled -Algorithm SHA256).Hash -ne $helperHash) {
+                  throw 'Packaged SecureWeb transport checksum mismatch'
+              }
+              $PSNativeCommandUseErrorActionPreference = $false
+              $helperOutput = & $bundled 2>&1
+              $helperExit = $LASTEXITCODE
+              if ($helperExit -ne 1 -or ($helperOutput | Out-String) -notlike '*usage: secureweb-desktop-transport --profile *') {
+                  throw 'Packaged SecureWeb transport did not start correctly'
+              }
+          }
+
+          $releaseDir = Join-Path $env:GITHUB_WORKSPACE 'release'
+          New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+          Copy-Item -LiteralPath $installer.FullName -Destination (Join-Path $releaseDir 'nextcloud-secureweb-windows-x86_64.exe')
+
+      - name: Upload Windows installer
+        if: inputs.package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextcloud-windows
+          path: release/nextcloud-secureweb-windows-x86_64.exe
+          if-no-files-found: error
+          compression-level: 0

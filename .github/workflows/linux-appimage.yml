@@ -4,37 +4,130 @@ name: Linux Appimage Package
 on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review, labeled, closed]
+  workflow_call:
+    inputs:
+      package:
+        description: Package the SecureWeb helper with the desktop client
+        type: boolean
+        default: false
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: linux-appimage-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    if: "${{ github.event.action != 'closed' && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'os: :penguin: Linux') }}"
+    if: >-
+      (github.event_name != 'pull_request' && github.ref == 'refs/heads/master') ||
+      (github.event_name == 'pull_request' && github.event.action != 'closed' &&
+      !github.event.pull_request.draft &&
+      contains(github.event.pull_request.labels.*.name, 'os: :penguin: Linux'))
     name: Linux Appimage Package
     runs-on: ubuntu-latest
     container: ghcr.io/nextcloud/continuous-integration-client-appimage-qt6:client-appimage-el9-6.11.2-4
+    env:
+      PACKAGE_RELEASE: ${{ inputs.package || github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Test AppImage icon and desktop entry
         run: PATH="$PATH:/root/linux-gcc-x86_64/dev-utils/bin" python3 admin/linux/tests/test_appimage_icon.py
+
+      - name: Stage pinned SecureWeb helper
+        id: stage-secureweb
+        if: env.PACKAGE_RELEASE == 'true'
+        shell: bash
+        run: |
+          metadata="$(python3 - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          helper = json.loads(Path(".secureweb-desktop-helper").read_text(encoding="utf-8"))
+          tag = helper["tag"]
+          source = helper["source"]
+          digest = helper["linux_sha256"]
+          if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", tag):
+              raise SystemExit("Invalid SecureWeb helper release tag")
+          if not re.fullmatch(r"[0-9a-f]{40}", source):
+              raise SystemExit("Invalid SecureWeb helper source commit")
+          if not re.fullmatch(r"[0-9a-f]{64}", digest):
+              raise SystemExit("Invalid SecureWeb Linux helper SHA-256")
+          print(tag, source, digest)
+          PY
+          )"
+          read -r tag source digest <<< "$metadata"
+          printf 'Using SecureWeb helper from %s\n' "$source"
+          download="$(mktemp)"
+          trap 'rm -f -- "$download"' EXIT
+          curl --fail --location --silent --show-error --retry 3 \
+            --proto '=https' --proto-redir '=https' --output "$download" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/secureweb-desktop-transport-linux-x86_64"
+          printf '%s  %s\n' "$digest" "$download" | sha256sum --check --strict
+          install -D -m 0755 "$download" secureweb-bin/secureweb-desktop-transport
+          printf 'sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
 
       - name: Configure, compile and package
         id: build-appimage
         env:
           PR_ID: ${{ github.event.number }}
         run: |
-            BUILDNR=${GITHUB_RUN_ID} VERSION_SUFFIX=${GITHUB_HEAD_REF} BUILD_UPDATER=ON DESKTOP_CLIENT_ROOT=`pwd` EXECUTABLE_NAME=nextcloud QT_BASE_DIR=/root/linux-gcc-x86_64 /bin/bash -c "./admin/linux/build-appimage.sh"
+          BUILDNR="$GITHUB_RUN_ID" VERSION_SUFFIX="${GITHUB_HEAD_REF:-secureweb}" \
+            BUILD_UPDATER=ON DESKTOP_CLIENT_ROOT="$PWD" EXECUTABLE_NAME=nextcloud \
+            QT_BASE_DIR=/root/linux-gcc-x86_64 bash ./admin/linux/build-appimage.sh
 
-      - name: Upload AppImage artifact
-        id: upload-appimage
+      - name: Upload pull request AppImage
+        if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextcloud-appimage-pr-${{ github.event.number }}
           path: ${{ steps.build-appimage.outputs.APPIMAGE_NAME }}
           overwrite: true
+          if-no-files-found: error
           compression-level: 0 # squashfs is already compressed
+
+      - name: Name release AppImage
+        if: env.PACKAGE_RELEASE == 'true'
+        env:
+          APPIMAGE: ${{ steps.build-appimage.outputs.APPIMAGE_NAME }}
+        run: mv -- "$APPIMAGE" nextcloud-secureweb-linux-x86_64.AppImage
+
+      - name: Verify packaged client and helper
+        if: env.PACKAGE_RELEASE == 'true'
+        shell: bash
+        env:
+          SECUREWEB_HELPER_SHA256: ${{ steps.stage-secureweb.outputs.sha256 }}
+        run: |
+          appimage="$PWD/nextcloud-secureweb-linux-x86_64.AppImage"
+          scratch="$(mktemp -d)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          cd "$scratch"
+          "$appimage" --appimage-extract >/dev/null
+          test -x squashfs-root/usr/bin/nextcloud
+          helper=squashfs-root/usr/bin/secureweb-desktop-transport
+          test -x "$helper"
+          printf '%s  %s\n' "$SECUREWEB_HELPER_SHA256" "$helper" | sha256sum --check --strict
+          QT_QPA_PLATFORM=offscreen APPDIR="$PWD/squashfs-root" \
+            timeout 30s ./squashfs-root/AppRun --version
+          status=0
+          output="$(env -u LD_LIBRARY_PATH "$helper" 2>&1)" || status=$?
+          if [[ "$status" != 1 || "$output" != *"usage: secureweb-desktop-transport --profile "* ]]; then
+            printf '%s\n' "$output" >&2
+            exit 1
+          fi
+
+      - name: Upload release AppImage
+        if: env.PACKAGE_RELEASE == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextcloud-linux
+          path: nextcloud-secureweb-linux-x86_64.AppImage
+          if-no-files-found: error
+          compression-level: 0

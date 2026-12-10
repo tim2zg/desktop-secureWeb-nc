@@ -1,0 +1,50 @@
+# SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: SecureWeb Desktop release
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: secureweb-desktop-publish-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-tests:
+    if: github.ref == 'refs/heads/master'
+    uses: ./.github/workflows/linux-gcc-compile-tests.yml
+  linux-package:
+    if: github.ref == 'refs/heads/master'
+    uses: ./.github/workflows/linux-appimage.yml
+    with:
+      package: true
+  windows-package:
+    if: github.ref == 'refs/heads/master'
+    uses: ./.github/workflows/windows-build-and-test.yml
+    with:
+      package: true
+  publish:
+    needs: [linux-tests, linux-package, windows-package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: nextcloud-linux
+          path: release/linux
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: nextcloud-windows
+          path: release/windows
+      - name: Publish verified installers as a GitHub prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/publish-secureweb-release.sh

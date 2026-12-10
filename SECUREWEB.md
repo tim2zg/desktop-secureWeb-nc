@@ -11,10 +11,23 @@ v2 envelope transport to Nextcloud Desktop and Element Desktop. Initial packages
 are Windows x64 prereleases. Native application encryption and permissions remain
 separate from SecureWeb transport protection.
 
+## Install a build from GitHub
+
+Successful builds of `master` publish a prerelease with a Linux x86-64
+AppImage, a Windows x86-64 installer and `SHA256SUMS.txt`. Both packages
+include the SecureWeb desktop transport. Use the commit in the release's
+`secureweb-core-revision.txt` to build your matching gateway and generate
+the client profile.
+
+On Linux, run `chmod +x nextcloud-secureweb-linux-x86_64.AppImage` before
+launching the downloaded AppImage. On Windows, run the downloaded installer.
+
+Browse the [Nextcloud Desktop fork releases](https://github.com/tim2zg/desktop-secureWeb-nc/releases).
+
 ## Build the current Nextcloud connector
 
 For a source build paired with the current `tim2zg/secureWeb` checkout, follow
-[Nextcloud Desktop through SecureWeb](https://github.com/tim2zg/secureWeb/blob/main/docs/NEXTCLOUD-DESKTOP.md).
+[Nextcloud Desktop through SecureWeb](https://github.com/tim2zg/secureWeb/blob/release/nextcloud-desktop/docs/NEXTCLOUD-DESKTOP.md).
 In a shared development workspace the guide is at
 `../secureWeb/docs/NEXTCLOUD-DESKTOP.md`. Build and run the matching
 `secureweb-desktop-transport` beside the Desktop executable. The configuration

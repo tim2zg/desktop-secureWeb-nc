@@ -95,7 +95,11 @@ rm ./${APPIMAGE_NAME}
 cp -r ./squashfs-root ./linuxdeploy-squashfs-root
 
 export LD_LIBRARY_PATH=${QT_BASE_DIR}/lib:${QT_BASE_DIR}/lib64:/app/usr/lib64:/app/usr/lib:/usr/local/lib/x86_64-linux-gnu:/usr/local/lib:/usr/local/lib64
-./linuxdeploy-squashfs-root/AppRun --desktop-file=${DESKTOP_FILE} --icon-file="${ICON_FILE}" --library=${OPENVFS_VFS_PLUGIN} --executable=usr/bin/${EXECUTABLE_NAME} --appdir=AppDir
+executables=(--executable="usr/bin/${EXECUTABLE_NAME}")
+if [[ -x usr/bin/secureweb-desktop-transport ]]; then
+    executables+=(--executable=usr/bin/secureweb-desktop-transport)
+fi
+./linuxdeploy-squashfs-root/AppRun --desktop-file=${DESKTOP_FILE} --icon-file="${ICON_FILE}" --library=${OPENVFS_VFS_PLUGIN} "${executables[@]}" --appdir=AppDir
 
 mv AppDir/usr/lib/*sync_vfs_openvfs.so AppDir/usr/plugins
 mv /root/linux-gcc-x86_64/bin/openvfs  /root/linux-gcc-x86_64/bin/openvfs_stat AppDir/usr/bin
@@ -119,7 +123,7 @@ export QML_SOURCES_PATHS=${DESKTOP_CLIENT_ROOT}/src/gui
 	--library=/usr/lib64/libOpenGL.so.0 --library=/usr/lib64/libGLX.so.0 --library=/usr/lib64/libEGL.so.1 --library=/usr/lib64/libGLdispatch.so.0 --library=/usr/lib64/libdrm.so.2 --library=/usr/lib64/libgbm.so.1 \
 	--library=/root/linux-gcc-x86_64/lib/libuuid.so.1 --library=/root/linux-gcc-x86_64/lib/libgpg-error.so.0 --library=/root/linux-gcc-x86_64/lib/libz.so.1 --library=/root/linux-gcc-x86_64/lib/libpcre2-8.so.0 --library=/root/linux-gcc-x86_64/lib/libexpat.so.1 \
 	--library=/root/linux-gcc-x86_64/lib/libfreetype.so.6 --library=/root/linux-gcc-x86_64/lib/libglib-2.0.so.0 --library=/root/linux-gcc-x86_64/lib/libopenvfs.so \
-	--icon-file="${ICON_FILE}" --executable=usr/bin/${EXECUTABLE_NAME} --appdir=AppDir --output appimage
+	--icon-file="${ICON_FILE}" "${executables[@]}" --appdir=AppDir --output appimage
 
 # Workaround issue #103 and #7231
 export APPIMAGETOOL=appimagetool-x86_64.AppImage
@@ -133,6 +137,11 @@ rm -rf ./squashfs-root
 APPIMAGE=$(ls *.AppImage)
 ./"${APPIMAGE}" --appimage-extract
 rm ./"${APPIMAGE}"
+secureweb_helper="${DESKTOP_CLIENT_ROOT}/secureweb-bin/secureweb-desktop-transport"
+if [[ -x "$secureweb_helper" ]]; then
+    # Keep the pinned ELF intact after linuxdeploy strips and adjusts executables.
+    install -m 0755 "$secureweb_helper" squashfs-root/usr/bin/secureweb-desktop-transport
+fi
 chmod -R a+rX '/app/squashfs-root'
 chmod a+rx '/app/squashfs-root/AppRun'
 LD_LIBRARY_PATH="$PWD/appimagetool-squashfs-root/usr/lib":$LD_LIBRARY_PATH PATH="$PWD/appimagetool-squashfs-root/usr/bin":$PATH appimagetool -n ./squashfs-root "${APPIMAGE}"

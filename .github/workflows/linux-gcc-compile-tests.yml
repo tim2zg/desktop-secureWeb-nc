@@ -2,17 +2,16 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 name: Linux GCC compilation and tests
 on:
-  push:
-    branches: [master]
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review, closed]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: desktop-linux-gcc-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
