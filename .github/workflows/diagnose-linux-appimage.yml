@@ -89,17 +89,26 @@ jobs:
               r"CMake Error|fatal error|(^|: )error:|^FAILED:|ninja:|No space|Killed|"
               r"cannot |not found|No such file|undefined reference|unable to|failed", re.I
           )
-          chosen = set(range(max(0, len(lines) - 7), len(lines)))
-          for index in [i for i, line in enumerate(lines) if pattern.search(line)][-8:]:
+          lines = [re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line) for line in lines]
+          failed = [i for i, line in enumerate(lines) if line.startswith("FAILED:")]
+          errors = [i for i, line in enumerate(lines) if pattern.search(line)][-10:]
+          chosen = set(range(max(0, len(lines) - 10), len(lines)))
+          for index in errors:
               chosen.update(range(index, min(index + 3, len(lines))))
-          for index in sorted(chosen)[-24:]:
-              line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", lines[index])
+          for index in failed[-3:]:
+              chosen.update(range(index, min(index + 15, len(lines))))
+          report = []
+          for index in sorted(chosen)[-50:]:
+              line = lines[index]
               line = re.sub(r"https?://[^\s\"'<>]+", "[url redacted]", line)
               line = re.sub(r"(?i)(authorization|token|secret|password|sig)[=: ]+\S+",
                             r"\1=[redacted]", line)
-              line = line.strip()[:420].replace("%", "%25").replace("\r", "%0D")
+              line = line.strip()[:420]
               if line:
-                  print(f"::error::{line}")
+                  report.append(line)
+          details = "\n".join(report).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          if details:
+              print(f"::error title=Linux AppImage failure::{details}")
           ANNOTATE
           fi
           exit "$status"
