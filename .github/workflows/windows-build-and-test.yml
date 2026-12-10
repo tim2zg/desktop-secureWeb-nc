@@ -173,6 +173,13 @@ jobs:
         if: inputs.package
         shell: pwsh
         run: |
+          trap {
+              $message = $_.Exception.Message -replace 'https?://\S+', '[url]'
+              $message = $message.Substring(0, [Math]::Min(2600, $message.Length))
+              $message = $message.Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')
+              Write-Host "::error title=Windows installer verification failed::$message"
+              exit 1
+          }
           $helper = Join-Path $env:GITHUB_WORKSPACE 'secureweb-bin/secureweb-desktop-transport.exe'
           $helperHash = (Get-FileHash -LiteralPath $helper -Algorithm SHA256).Hash
 
@@ -194,8 +201,14 @@ jobs:
           }
           Set-Content -LiteralPath $blacklist -Value $rules.Replace($originalRule, $helperRule) -NoNewline
 
-          python "$env:CRAFT_MASTER_LOCATION/CraftMaster.py" --config "$env:CRAFT_MASTER_CONFIG" --target $env:CRAFT_TARGET -c --package nextcloud-client
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $packageLog = Join-Path $env:RUNNER_TEMP 'secureweb-craft-package.log'
+          $PSNativeCommandUseErrorActionPreference = $false
+          python "$env:CRAFT_MASTER_LOCATION/CraftMaster.py" --config "$env:CRAFT_MASTER_CONFIG" --target $env:CRAFT_TARGET -c --package nextcloud-client 2>&1 | Tee-Object -FilePath $packageLog
+          if ($LASTEXITCODE -ne 0) {
+              $messages = Select-String -Path $packageLog -Pattern '\b(error|failed|critical|exception|missing)\b' |
+                  Select-Object -Last 8 -ExpandProperty Line
+              throw "Craft could not create the installer. $($messages -join [Environment]::NewLine)"
+          }
 
           $installers = @(Get-ChildItem (Join-Path $env:CRAFT_TARGET 'tmp') -Recurse -File -Filter 'nextcloud-client-*.exe')
           if ($installers.Count -ne 1) {
@@ -231,6 +244,7 @@ jobs:
           $releaseDir = Join-Path $env:GITHUB_WORKSPACE 'release'
           New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
           Copy-Item -LiteralPath $installer.FullName -Destination (Join-Path $releaseDir 'nextcloud-secureweb-windows-x86_64.exe')
+          exit 0
 
       - name: Upload Windows installer
         if: inputs.package
