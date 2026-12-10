@@ -11,6 +11,7 @@
 #include <QtTest>
 
 #include <sqlite3.h>
+#include <utility>
 
 #include "common/syncjournaldb.h"
 #include "common/syncjournalfilerecord.h"
@@ -143,6 +144,82 @@ private Q_SLOTS:
         QVERIFY(columnsAfterConnect.indexOf(quotaBytesAvailable.toLatin1()) > -1);
         QVERIFY(_db.hasDefaultValue(quotaBytesUsed));
         QVERIFY(_db.hasDefaultValue(quotaBytesAvailable));
+    }
+
+    void testUniqueInodeIndexRemoval_data()
+    {
+        QTest::addColumn<bool>("hasUniqueInodeIndex");
+
+        QTest::newRow("existing-index") << true;
+        QTest::newRow("already-removed") << false;
+    }
+
+    void testUniqueInodeIndexRemoval()
+    {
+        QFETCH(bool, hasUniqueInodeIndex);
+
+        SyncJournalDb journal(_tempDir.filePath(u"inode-index-%1.db"_s.arg(hasUniqueInodeIndex)));
+        auto records = QList<SyncJournalFileRecord>{};
+        for (const auto &path : QByteArrayList{"existing", "unknown", "folder"}) {
+            SyncJournalFileRecord record;
+            record._path = path;
+            record._inode = path == "unknown" ? 0 : 100 + records.size();
+            record._modtime = 123456789;
+            record._type = path == "folder" ? ItemTypeDirectory : ItemTypeFile;
+            record._etag = "etag-" + path;
+            record._fileId = "id-" + path;
+            record._fileSize = 123;
+            record._remotePerm = RemotePermissions::fromDbValue("RW");
+            record._checksumHeader = "MD5:checksum-" + path;
+            QVERIFY(journal.setFileRecord(record));
+            records.append(record);
+        }
+        journal.close();
+
+        {
+            SqlDatabase legacyDb;
+            QVERIFY(legacyDb.openOrCreateReadWrite(journal.databaseFilePath()));
+            SqlQuery query(legacyDb);
+            query.prepare("UPDATE metadata SET inode=NULL WHERE path='unknown';");
+            QVERIFY(query.exec());
+            if (hasUniqueInodeIndex) {
+                query.prepare("CREATE UNIQUE INDEX metadata_unique_inode ON metadata(inode);");
+                QVERIFY(query.exec());
+            }
+        }
+
+        for (auto openCount = 0; openCount < 2; ++openCount) {
+            QVERIFY(journal.checkConnect());
+            {
+                SqlQuery query(journal._db);
+                query.prepare("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='metadata_unique_inode';");
+                QVERIFY(query.exec());
+                QVERIFY(query.next().hasData);
+                QCOMPARE(query.intValue(0), 0);
+            }
+
+            if (openCount == 0) {
+                for (const auto &path : QByteArrayList{"duplicate1", "duplicate2", "zero1", "zero2"}) {
+                    auto record = records.first();
+                    record._path = path;
+                    record._inode = path.startsWith("zero") ? 0 : records.first()._inode;
+                    QVERIFY(journal.setFileRecord(record));
+                    if (path == "duplicate1") {
+                        record._inode = 0;
+                    }
+                    QVERIFY(journal.updateLocalMetadata(record.path(), record._modtime, record._fileSize, record._inode, {}));
+                    records.append(record);
+                }
+            }
+
+            QCOMPARE(journal.getFileRecordCount(), records.size());
+            for (const auto &expected : records) {
+                SyncJournalFileRecord actual;
+                QVERIFY(journal.getFileRecord(expected._path, &actual));
+                QVERIFY2(actual == expected, expected._path.constData());
+            }
+            journal.close();
+        }
     }
 
     void testFileRecordChecksum()
@@ -512,10 +589,11 @@ private Q_SLOTS:
 
     void testHasFileIds()
     {
+        const auto instanceId = "oc123xyz987e"_ba;
         QList<qint64> allFileIds = {};
-        const auto makeEntry = [this, &allFileIds](const qint64 &fileId) -> void {
+        const auto makeEntry = [this, &allFileIds, &instanceId](const qint64 &fileId) -> void {
             SyncJournalFileRecord record;
-            record._fileId = u"%1oc123xyz987e"_s.arg(fileId, 8, 10, '0'_L1).toLocal8Bit();
+            record._fileId = u"%1"_s.arg(fileId, 8, 10, '0'_L1).toLatin1() + instanceId;
             record._modtime = QDateTime::currentSecsSinceEpoch();
             record._path = u"item%1"_s.arg(fileId).toLocal8Bit();
             record._type = ItemTypeFile;
@@ -544,37 +622,232 @@ private Q_SLOTS:
         makeEntry(maxInt64); // have an entry for the maximum int64 value
 
         // these exist:
-        QVERIFY(_db.hasFileIds({4}));
-        QVERIFY(_db.hasFileIds({-9}));
-        QVERIFY(_db.hasFileIds({8, 25, 31}));
-        QVERIFY(_db.hasFileIds({maxInt32 + 4, maxInt64 - 17}));
-        QVERIFY(_db.hasFileIds({maxInt64 - 17}));
-        QVERIFY(_db.hasFileIds({maxInt64}));
+        QVERIFY(_db.hasFileIds({4}, instanceId));
+        QVERIFY(_db.hasFileIds({-9}, instanceId));
+        QVERIFY(_db.hasFileIds({8, 25, 31}, instanceId));
+        QVERIFY(_db.hasFileIds({maxInt32 + 4, maxInt64 - 17}, instanceId));
+        QVERIFY(_db.hasFileIds({maxInt64 - 17}, instanceId));
+        QVERIFY(_db.hasFileIds({maxInt64}, instanceId));
 
         // these don't:
-        QVERIFY(!_db.hasFileIds({-8}));
-        QVERIFY(!_db.hasFileIds({-16}));
-        QVERIFY(!_db.hasFileIds({-(maxInt32 + 4)}));
-        QVERIFY(!_db.hasFileIds({maxInt64 - 33}));
-        QVERIFY(!_db.hasFileIds({maxInt32 + 33}));
-        QVERIFY(!_db.hasFileIds({std::numeric_limits<qint32>::min()}));
-        QVERIFY(!_db.hasFileIds({std::numeric_limits<qint64>::min()}));
+        QVERIFY(!_db.hasFileIds({-8}, instanceId));
+        QVERIFY(!_db.hasFileIds({-16}, instanceId));
+        QVERIFY(!_db.hasFileIds({-(maxInt32 + 4)}, instanceId));
+        QVERIFY(!_db.hasFileIds({maxInt64 - 33}, instanceId));
+        QVERIFY(!_db.hasFileIds({maxInt32 + 33}, instanceId));
+        QVERIFY(!_db.hasFileIds({std::numeric_limits<qint32>::min()}, instanceId));
+        QVERIFY(!_db.hasFileIds({std::numeric_limits<qint64>::min()}, instanceId));
 
         // as fileids are padded with zeroes, ensure that there is no accidental base-8 conversion done
         // 0o37 (octal) == 31 (decimal) --> 37(dec) does not exist, but 31(dec) does.
-        QVERIFY(_db.hasFileIds({037})); // octal
-        QVERIFY(!_db.hasFileIds({37})); // decimal
+        QVERIFY(_db.hasFileIds({037}, instanceId)); // octal
+        QVERIFY(!_db.hasFileIds({37}, instanceId)); // decimal
 
-        QVERIFY(!_db.hasFileIds({33}));    // 33 does not exist...
-        QVERIFY(_db.hasFileIds({33, 25})); // ...but 25 does
+        QVERIFY(!_db.hasFileIds({33}, instanceId)); // 33 does not exist...
+        QVERIFY(_db.hasFileIds({33, 25}, instanceId)); // ...but 25 does
 
         // nothing doesn't exist
-        QVERIFY(!_db.hasFileIds({}));
+        QVERIFY(!_db.hasFileIds({}, instanceId));
 
         // checking for a large amount of file ids should also work just fine, and be reasonably fast.
         QBENCHMARK {
-            QVERIFY(_db.hasFileIds(allFileIds));
+            QVERIFY(_db.hasFileIds(allFileIds, instanceId));
         }
+    }
+
+    void testHasFileIdsWithDigitLeadingInstanceId_data()
+    {
+        QTest::addColumn<QByteArray>("instanceId");
+        QTest::addColumn<QByteArray>("davFileId");
+        QTest::addColumn<qint64>("fileId");
+        QTest::addColumn<qint64>("fileIdWithSuffixDigits");
+
+        QTest::newRow("digit-leading") << "123xyz"_ba << "00000042123xyz"_ba << qint64{42} << qint64{42123};
+        QTest::newRow("all-digits") << "123"_ba << "603493314123"_ba << qint64{603493314} << qint64{603493314123};
+    }
+
+    void testHasFileIdsWithDigitLeadingInstanceId()
+    {
+        QFETCH(QByteArray, instanceId);
+        QFETCH(QByteArray, davFileId);
+        QFETCH(qint64, fileId);
+        QFETCH(qint64, fileIdWithSuffixDigits);
+
+        auto record = SyncJournalFileRecord{};
+        record._path = "digit-leading-instance-item"_ba;
+        record._fileId = davFileId;
+        record._modtime = QDateTime::currentSecsSinceEpoch();
+        record._type = ItemTypeFile;
+        record._etag = "etag"_ba;
+        QVERIFY(_db.setFileRecord(record));
+
+        QVERIFY(_db.hasFileIds({fileId}, instanceId));
+        QVERIFY(!_db.hasFileIds({fileIdWithSuffixDigits}, instanceId));
+        QVERIFY(!_db.hasFileIds({fileId}, "other-instance"_ba));
+    }
+
+    void testDataFingerprintOnlyWrittenWhenChanged()
+    {
+        SyncJournalDb journal(_tempDir.filePath(u"fingerprint.db"_s));
+        QVERIFY(journal.checkConnect());
+        const auto totalChanges = [&journal] {
+            return sqlite3_total_changes(journal._db.sqliteDb());
+        };
+
+        auto changesBefore = totalChanges();
+        journal.setDataFingerprint({});
+        QCOMPARE(totalChanges(), changesBefore);
+        QVERIFY(journal.dataFingerprint().isEmpty());
+
+        journal.setDataFingerprint("fingerprint-1"_ba);
+        QVERIFY(totalChanges() > changesBefore);
+        QCOMPARE(journal.dataFingerprint(), "fingerprint-1"_ba);
+
+        changesBefore = totalChanges();
+        journal.setDataFingerprint("fingerprint-1"_ba);
+        QCOMPARE(totalChanges(), changesBefore);
+
+        journal.setDataFingerprint("fingerprint-2"_ba);
+        QVERIFY(totalChanges() > changesBefore);
+        QCOMPARE(journal.dataFingerprint(), "fingerprint-2"_ba);
+
+        journal.close();
+        QVERIFY(journal.checkConnect());
+        changesBefore = totalChanges();
+        journal.setDataFingerprint("fingerprint-2"_ba);
+        QCOMPARE(totalChanges(), changesBefore);
+        QCOMPARE(journal.dataFingerprint(), "fingerprint-2"_ba);
+
+        journal.setDataFingerprint({});
+        QVERIFY(totalChanges() > changesBefore);
+        QVERIFY(journal.dataFingerprint().isEmpty());
+    }
+
+    void testDataFingerprintChecksConnectionOnce()
+    {
+        SyncJournalDb journal(_tempDir.filePath(u"fingerprint-connection.db"_s));
+        QVERIFY(journal.open());
+        journal.setDataFingerprint("fingerprint"_ba);
+        const auto changesBefore = sqlite3_total_changes(journal._db.sqliteDb());
+
+        journal.autotestFailCounter = 1;
+        journal.setDataFingerprint("fingerprint"_ba);
+        journal.autotestFailCounter = -1;
+
+        QCOMPARE(sqlite3_total_changes(journal._db.sqliteDb()), changesBefore);
+    }
+
+    void testDataFingerprintCanBeClearedWhenComparisonFails()
+    {
+        SyncJournalDb journal(_tempDir.filePath(u"fingerprint-read-error.db"_s));
+        QVERIFY(journal.open());
+        journal.setDataFingerprint("old-fingerprint"_ba);
+        QCOMPARE(journal.dataFingerprint(), "old-fingerprint"_ba);
+
+        auto interruptRead = true;
+        const auto progress = [](void *context) -> int {
+            return std::exchange(*static_cast<bool *>(context), false);
+        };
+        auto *const connection = journal._db.sqliteDb();
+        sqlite3_progress_handler(connection, 1, progress, &interruptRead);
+        journal.setDataFingerprint({});
+        sqlite3_progress_handler(connection, 0, nullptr, nullptr);
+
+        QVERIFY(!interruptRead);
+        QVERIFY(journal.dataFingerprint().isEmpty());
+    }
+
+    void testStaleFlagsCleanupSkippedWithoutChanges()
+    {
+        SyncJournalDb journal(_tempDir.filePath(u"stale-flags.db"_s));
+        QVERIFY(journal.checkConnect());
+
+        QByteArrayList statements;
+        const auto traceStatement = [](unsigned, void *context, void *statement, void *) -> int {
+            static_cast<QByteArrayList *>(context)->append(sqlite3_sql(static_cast<sqlite3_stmt *>(statement)));
+            return 0;
+        };
+        sqlite3_trace_v2(journal._db.sqliteDb(), SQLITE_TRACE_STMT, traceStatement, &statements);
+        const auto cleanupScanCount = [&statements] {
+            return std::count_if(statements.cbegin(), statements.cend(), [](const QByteArray &sql) {
+                return sql.startsWith("DELETE FROM flags");
+            });
+        };
+
+        SyncJournalFileRecord record;
+        record._path = "kept"_ba;
+        record._modtime = QDateTime::currentSecsSinceEpoch();
+        record._type = ItemTypeFile;
+        record._etag = "etag"_ba;
+        record._fileId = "fileid"_ba;
+        QVERIFY(journal.setFileRecord(record));
+        auto pinStates = journal.internalPinStates();
+        pinStates.setForPath("kept"_ba, PinState::AlwaysLocal);
+        pinStates.setForPath("orphan"_ba, PinState::OnlineOnly);
+
+        journal.deleteStaleFlagsEntries();
+        QCOMPARE(cleanupScanCount(), 1);
+        QCOMPARE(*pinStates.rawForPath("orphan"_ba), PinState::Inherited);
+        QCOMPARE(*pinStates.rawForPath("kept"_ba), PinState::AlwaysLocal);
+
+        // nothing was written since the last cleanup, so nothing can have become stale
+        journal.deleteStaleFlagsEntries();
+        QCOMPARE(cleanupScanCount(), 1);
+
+        pinStates.setForPath("new-orphan"_ba, PinState::OnlineOnly);
+        journal.deleteStaleFlagsEntries();
+        QCOMPARE(cleanupScanCount(), 2);
+        QCOMPARE(*pinStates.rawForPath("new-orphan"_ba), PinState::Inherited);
+
+        QVERIFY(journal.deleteFileRecord(u"kept"_s));
+        journal.deleteStaleFlagsEntries();
+        QCOMPARE(cleanupScanCount(), 3);
+        QCOMPARE(*pinStates.rawForPath("kept"_ba), PinState::Inherited);
+
+        // a new connection does not know what happened while the database was closed
+        journal.close();
+        {
+            SqlDatabase otherConnection;
+            QVERIFY(otherConnection.openOrCreateReadWrite(journal.databaseFilePath()));
+            SqlQuery query(otherConnection);
+            query.prepare("INSERT INTO flags (path, pinState) VALUES ('orphan-while-closed', 1);");
+            QVERIFY(query.exec());
+        }
+        QVERIFY(journal.checkConnect());
+        journal.deleteStaleFlagsEntries();
+        QCOMPARE(*pinStates.rawForPath("orphan-while-closed"_ba), PinState::Inherited);
+    }
+
+    void testStaleFlagsCleanupRetriedAfterRollback()
+    {
+        SyncJournalDb journal(_tempDir.filePath(u"stale-flags-rollback.db"_s));
+        QVERIFY(journal.open());
+        auto pinStates = journal.internalPinStates();
+        pinStates.setForPath("orphan"_ba, PinState::OnlineOnly);
+        QCOMPARE(*pinStates.rawForPath("orphan"_ba), PinState::OnlineOnly);
+
+        journal.commitIfNeededAndStartNewTransaction(u"cleanup"_s);
+        journal.deleteStaleFlagsEntries();
+        QCOMPARE(*pinStates.rawForPath("orphan"_ba), PinState::Inherited);
+
+        auto *const connection = journal._db.sqliteDb();
+        sqlite3_commit_hook(
+            connection,
+            [](void *) {
+                return 1;
+            },
+            nullptr);
+        journal.commit(u"reject cleanup commit"_s, false);
+        sqlite3_commit_hook(connection, nullptr, nullptr);
+        QVERIFY(sqlite3_get_autocommit(connection));
+        QCOMPARE(*pinStates.rawForPath("orphan"_ba), PinState::OnlineOnly);
+
+        journal.commitIfNeededAndStartNewTransaction(u"retry cleanup"_s);
+        journal.deleteStaleFlagsEntries();
+        QCOMPARE(*pinStates.rawForPath("orphan"_ba), PinState::Inherited);
+        QVERIFY(!sqlite3_get_autocommit(connection));
+        journal.commit(u"finish retry"_s, false);
+        QCOMPARE(*pinStates.rawForPath("orphan"_ba), PinState::Inherited);
     }
 
 private:

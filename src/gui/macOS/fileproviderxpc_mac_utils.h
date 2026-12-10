@@ -7,6 +7,10 @@
 
 #include <QHash>
 #include <QLoggingCategory>
+#include <QUrl>
+
+#include <chrono>
+#include <optional>
 
 #include "fileproviderxpcconnection.h"
 
@@ -17,6 +21,10 @@
 #import "fileproviderservice.h"
 
 namespace OCC::Mac::FileProviderXPCUtils {
+
+// QUrl::toString() emits Unicode IDN hosts; Swift/NextcloudKit percent-encodes
+// those hosts instead of using ACE, breaking TLS verification.
+QString urlForFileProviderXPC(const QUrl &url);
 
 NSArray<NSFileProviderManager *> *getDomainManagers();
 NSArray<NSDictionary<NSFileProviderServiceName, NSFileProviderService *> *> *getFileProviderServices(NSArray<NSFileProviderManager *> *managers);
@@ -39,4 +47,19 @@ NSString *getFileProviderDomainIdentifier(NSObject<ClientCommunicationProtocol> 
  * pointers back to ARC when they are no longer needed.
  */
 ClientCommunicationConnections processClientCommunicationConnections(NSArray<NSXPCConnection *> *connections, OCC::Mac::FileProviderService *service);
+
+/**
+ * @brief Ask a client communication service to delete the password of its domain and wait for the reply.
+ * @param clientCommService The remote service of one domain. With nil, no request is sent.
+ * @return The reply, or std::nullopt when there is no service or no reply arrived within the timeout.
+ */
+std::optional<bool> deletePassword(NSObject<ClientCommunicationProtocol> *clientCommService, std::chrono::nanoseconds timeout);
+
+/**
+ * @brief Ask the extension of a domain to delete the password of its domain, through a connection of its own.
+ *
+ * This does not depend on configured or still valid XPC connections, which domain removal at startup cannot rely on.
+ * @return The reply, or std::nullopt when the extension could not be reached or did not reply in time.
+ */
+std::optional<bool> deletePassword(NSFileProviderDomain *domain, OCC::Mac::FileProviderService *service);
 }

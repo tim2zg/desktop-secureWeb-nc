@@ -25,8 +25,11 @@
 #include "version.h"
 
 #ifndef TOKEN_AUTH_ONLY
-#include <QWidget>
+#include <QGuiApplication>
 #include <QHeaderView>
+#include <QScreen>
+#include <QWidget>
+#include <QWindow>
 #endif
 
 #include <QCoreApplication>
@@ -41,6 +44,8 @@
 #include <QSettings>
 #include <QStandardPaths>
 
+#include <algorithm>
+
 #define DEFAULT_REMOTE_POLL_INTERVAL 30000
 #define DEFAULT_MAX_LOG_LINES 20000
 
@@ -54,8 +59,6 @@ static constexpr char notificationRefreshIntervalC[] = "notificationRefreshInter
 static constexpr char deleteFilesThresholdC[] = "deleteFilesThreshold";
 static constexpr char updateCheckIntervalC[] = "updateCheckInterval";
 static constexpr char updateSegmentC[] = "updateSegment";
-static constexpr char overrideServerUrlC[] = "overrideServerUrl";
-static constexpr char overrideLocalDirC[] = "overrideLocalDir";
 static constexpr char geometryC[] = "geometry";
 static constexpr char timeoutC[] = "timeout";
 static constexpr char chunkSizeC[] = "chunkSize";
@@ -324,6 +327,45 @@ void ConfigFile::restoreGeometry(QWidget *w)
     w->restoreGeometry(getValue(geometryC, w->objectName()).toByteArray());
 #else
     Q_UNUSED(w)
+#endif
+}
+
+void ConfigFile::saveGeometry(QWindow *window)
+{
+#ifndef TOKEN_AUTH_ONLY
+    ASSERT(!window->objectName().isEmpty());
+    QSettings settings(configFile(), QSettings::IniFormat);
+    settings.beginGroup(window->objectName());
+    settings.setValue(QLatin1String(geometryC), window->geometry());
+    settings.sync();
+#else
+    Q_UNUSED(window)
+#endif
+}
+
+void ConfigFile::restoreGeometry(QWindow *window)
+{
+#ifndef TOKEN_AUTH_ONLY
+    ASSERT(!window->objectName().isEmpty());
+    QSettings settings(configFile(), QSettings::IniFormat);
+    settings.beginGroup(window->objectName());
+    const auto savedGeometry = settings.value(QLatin1String(geometryC)).toRect();
+    if (!savedGeometry.isValid()) {
+        return;
+    }
+
+    const auto size = savedGeometry.size().expandedTo(window->minimumSize()).boundedTo(window->maximumSize());
+    const auto screens = QGuiApplication::screens();
+    const auto positionIsOnScreen = std::any_of(screens.cbegin(), screens.cend(), [&savedGeometry](const QScreen *screen) {
+        return screen->availableGeometry().contains(savedGeometry.topLeft());
+    });
+    if (positionIsOnScreen) {
+        window->setGeometry(QRect(savedGeometry.topLeft(), size));
+    } else {
+        window->resize(size);
+    }
+#else
+    Q_UNUSED(window)
 #endif
 }
 
@@ -726,6 +768,16 @@ bool ConfigFile::setConfig(const QString &name, const QVariant &value, const QSt
     return true;
 }
 
+void ConfigFile::clearConfig(const QString &name, const QString &connectionGroupName)
+{
+    const auto groupName = connectionGroupName.isEmpty() ? defaultConnectionGroupName() : connectionGroupName;
+    QSettings settings(configFile(), QSettings::IniFormat);
+    settings.remove(name);
+    settings.beginGroup(groupName);
+    settings.remove(name);
+    settings.sync();
+}
+
 bool ConfigFile::isEnforced(const QString &name, const QString &connectionGroupName) const
 {
     return getConfig(name, {}, connectionGroupName).isEnforced();
@@ -880,26 +932,57 @@ void ConfigFile::setUpdateChannel(const QString &channel)
 
 [[nodiscard]] QString ConfigFile::overrideServerUrl() const
 {
-    QSettings settings(configFile(), QSettings::IniFormat);
-    return settings.value(QLatin1String(overrideServerUrlC), {}).toString();
+    return getConfig<QString>(QLatin1String(overrideServerUrlC));
 }
 
-void ConfigFile::setOverrideServerUrl(const QString &url)
+[[nodiscard]] bool ConfigFile::hasUserOverrideServerUrl() const
 {
-    QSettings settings(configFile(), QSettings::IniFormat);
-    settings.setValue(QLatin1String(overrideServerUrlC), url);
+    const auto resolved = getConfig(QLatin1String(overrideServerUrlC));
+    return resolved.source == SettingSourceType::UserConfig && !resolved.value.toString().isEmpty();
+}
+
+[[nodiscard]] bool ConfigFile::isOverrideServerUrlLocked() const
+{
+    return isEnforced(QLatin1String(overrideServerUrlC)) || hasUserOverrideServerUrl();
+}
+
+bool ConfigFile::setOverrideServerUrl(const QString &url)
+{
+    return setConfig(QLatin1String(overrideServerUrlC), url);
+}
+
+void ConfigFile::clearOverrideServerUrl()
+{
+    clearConfig(QLatin1String(overrideServerUrlC));
 }
 
 [[nodiscard]] QString ConfigFile::overrideLocalDir() const
 {
-    QSettings settings(configFile(), QSettings::IniFormat);
-    return settings.value(QLatin1String(overrideLocalDirC), {}).toString();
+    return getConfig<QString>(QLatin1String(overrideLocalDirC));
 }
 
-void ConfigFile::setOverrideLocalDir(const QString &localDir)
+[[nodiscard]] bool ConfigFile::hasUserOverrideLocalDir() const
 {
-    QSettings settings(configFile(), QSettings::IniFormat);
-    settings.setValue(QLatin1String(overrideLocalDirC), localDir);
+    const auto resolved = getConfig(QLatin1String(overrideLocalDirC));
+    return resolved.source == SettingSourceType::UserConfig && !resolved.value.toString().isEmpty();
+}
+
+[[nodiscard]] QString ConfigFile::overrideLocalDirForNewAccount(bool firstAccount) const
+{
+    if (!firstAccount && !hasUserOverrideLocalDir()) {
+        return {};
+    }
+    return overrideLocalDir();
+}
+
+bool ConfigFile::setOverrideLocalDir(const QString &localDir)
+{
+    return setConfig(QLatin1String(overrideLocalDirC), localDir);
+}
+
+void ConfigFile::clearOverrideLocalDir()
+{
+    clearConfig(QLatin1String(overrideLocalDirC));
 }
 
 bool ConfigFile::isVfsEnabled() const
@@ -1153,6 +1236,11 @@ void ConfigFile::setNewBigFolderSizeLimit(bool isChecked, qint64 mbytes)
 {
     setConfig(QLatin1String(newBigFolderSizeLimitC), mbytes);
     setConfig(QLatin1String(useNewBigFolderSizeLimitC), isChecked);
+}
+
+bool ConfigFile::wizardSelectiveSyncDefaultNothing() const
+{
+    return getConfig<bool>(QLatin1String(wizardSelectiveSyncDefaultNothingC));
 }
 
 bool ConfigFile::confirmExternalStorage() const

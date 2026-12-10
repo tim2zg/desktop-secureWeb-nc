@@ -14,6 +14,7 @@
 #include "configfile.h"
 #include "cookiejar.h"
 #include "creds/abstractcredentials.h"
+#include "httplogger.h"
 #include "networkjobs.h"
 #include "pushnotifications.h"
 #include "theme.h"
@@ -54,6 +55,7 @@
 #include "creds/abstractcredentials.h"
 
 using namespace QKeychain;
+using namespace Qt::StringLiterals;
 
 namespace {
 constexpr int pushNotificationsReconnectInterval = 1000 * 60 * 2;
@@ -405,10 +407,24 @@ QUrl Account::davUrl() const
     return Utility::concatUrlPath(url(), davPath());
 }
 
-QUrl Account::deprecatedPrivateLinkUrl(const QByteArray &numericFileId) const
+QUrl Account::internalLinkUrl(const QByteArray &numericFileId) const
 {
-    return Utility::concatUrlPath(_userVisibleUrl,
-        QLatin1String("/index.php/f/") + QUrl::toPercentEncoding(QString::fromLatin1(numericFileId)));
+    if (numericFileId.isEmpty()) {
+        return {};
+    }
+
+    const auto token = _capabilities.globalScaleToken();
+    const auto path = token.isEmpty() ? u"/index.php/f/"_s : u"/index.php/gf/"_s + QString::fromLatin1(QUrl::toPercentEncoding(token)) + u'/';
+    auto link = _userVisibleUrl;
+    auto basePath = link.path(QUrl::FullyEncoded);
+    if (basePath.endsWith(u'/')) {
+        basePath.chop(1);
+    }
+    // Keep escaped separators inside the token and file ID as path-component data.
+    link.setPath(basePath + path + QString::fromLatin1(QUrl::toPercentEncoding(QString::fromUtf8(numericFileId))), QUrl::TolerantMode);
+    link.setQuery(QString{});
+    link.setFragment(QString{});
+    return link;
 }
 
 /**
@@ -564,7 +580,6 @@ QSslConfiguration Account::getOrCreateSslConfig()
 void Account::setApprovedCerts(const QList<QSslCertificate> certs)
 {
     _approvedCerts = certs;
-    QSslConfiguration::defaultConfiguration().addCaCertificates(certs);
 }
 
 void Account::addApprovedCerts(const QList<QSslCertificate> certs)
@@ -634,7 +649,7 @@ void Account::setCredentialSetting(const QString &key, const QVariant &value)
 void Account::slotHandleSslErrors(QNetworkReply *reply, QList<QSslError> errors)
 {
     QString out;
-    QDebug(&out) << "SSL-Errors happened for url " << reply->url().toString();
+    QDebug(&out) << "SSL errors for" << HttpLogger::requestLogContext(*reply);
     for (const auto &error : errors) {
         QDebug(&out) << "\tError in " << error.certificate() << ":"
                      << error.errorString() << "(" << error.error() << ")"
@@ -659,7 +674,7 @@ void Account::slotHandleSslErrors(QNetworkReply *reply, QList<QSslError> errors)
 
     QList<QSslCertificate> approvedCerts;
     if (_sslErrorHandler.isNull()) {
-        qCWarning(lcAccount) << out << "called without valid SSL error handler for account" << url();
+        qCWarning(lcAccount) << out << "called without valid SSL error handler for account";
         return;
     }
 
@@ -676,7 +691,6 @@ void Account::slotHandleSslErrors(QNetworkReply *reply, QList<QSslError> errors)
         }
 
         if (!approvedCerts.isEmpty()) {
-            QSslConfiguration::defaultConfiguration().addCaCertificates(approvedCerts);
             addApprovedCerts(approvedCerts);
             Q_EMIT wantsAccountSaved(sharedFromThis());
 
@@ -1281,12 +1295,11 @@ void Account::listRemoteFolder(QPromise<OCC::PlaceholderCreateInfo> *promise, co
 
     QObject::connect(listFolderJob, &OCC::LsColJob::directoryListingIterated, this, [promise, remoteSyncRootPath, syncRootPath, journalForFolder, this](const QString &completeDavPath, const QMap<QString, QString> &properties) {
         if (!sender()->property("ignoredFirst").toBool()) {
-            qCDebug(lcAccount()) << "skip first item";
             sender()->setProperty("ignoredFirst", true);
             return;
         }
 
-        qCInfo(lcAccount()) << "ls col job" << syncRootPath << "new file" << completeDavPath << properties.count();
+        qCDebug(lcAccount()) << "ls col job" << syncRootPath << "new file" << completeDavPath << properties.count();
 
         const auto slash = completeDavPath.lastIndexOf('/');
         const auto itemFileName = completeDavPath.mid(slash + 1);
@@ -1294,7 +1307,7 @@ void Account::listRemoteFolder(QPromise<OCC::PlaceholderCreateInfo> *promise, co
 
         auto currentItemDbRecord = SyncJournalFileRecord{};
         if (journalForFolder->getFileRecord(absoluteItemPathName, &currentItemDbRecord) && currentItemDbRecord.isValid()) {
-            qCWarning(lcAccount()) << "skip existing item" << absoluteItemPathName;
+            qCCritical(lcAccount()) << "skip existing item" << absoluteItemPathName;
             return;
         }
 

@@ -14,16 +14,44 @@
 #include "gui/sharepermissions.h"
 #include "httplogger.h"
 
-#include <QJsonDocument>
+#include <QCryptographicHash>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
-#include <QCryptographicHash>
+#include <QRegularExpression>
 
 #include <memory>
 #include <filesystem>
 
+#include <system_error>
+
+#ifdef Q_OS_WIN
+#include <QProcess>
+#endif
+
 using namespace Qt::StringLiterals;
+
+bool hasCorrelatedHttpTrace(const QStringList &messages, const QString &requestId, QStringView method, int statusCode)
+{
+    const auto methodPattern = QRegularExpression{uR"(\b%1\b)"_s.arg(QRegularExpression::escape(method))};
+    const auto statusPattern = QRegularExpression{uR"(\b%1\b)"_s.arg(statusCode)};
+    auto sawRequest = false;
+    auto sawResponse = false;
+    for (auto message : messages) {
+        if (!message.contains(requestId)) {
+            continue;
+        }
+
+        message.remove(requestId);
+        if (message.contains(methodPattern)) {
+            const auto hasStatus = message.contains(statusPattern);
+            sawRequest |= !hasStatus;
+            sawResponse |= hasStatus;
+        }
+    }
+    return sawRequest && sawResponse;
+}
 
 PathComponents::PathComponents(const char *path)
     : PathComponents { QString::fromUtf8(path) }
@@ -457,7 +485,6 @@ FakePropfindReply::FakePropfindReply(FileInfo &remoteRootFileInfo, QNetworkAcces
         xml.writeTextElement(ocUri, QStringLiteral("id"), QString::fromUtf8(fileInfo.fileId));
         xml.writeTextElement(ocUri, QStringLiteral("fileid"), QString::fromUtf8(fileInfo.numericFileId()));
         xml.writeTextElement(ocUri, QStringLiteral("checksums"), QString::fromUtf8(fileInfo.checksums));
-        xml.writeTextElement(ocUri, QStringLiteral("privatelink"), href);
         xml.writeTextElement(ncUri, QStringLiteral("lock-owner"), fileInfo.lockOwnerId);
         xml.writeTextElement(ncUri, QStringLiteral("lock"), fileInfo.lockState == FileInfo::LockState::FileLocked ? QStringLiteral("1") : QStringLiteral("0"));
         xml.writeTextElement(ncUri, QStringLiteral("lock-owner-type"), fileInfo.lockOwnerId);
@@ -1704,3 +1731,17 @@ qint64 FakeJsonReply::bytesAvailable() const
 {
     return _body.size();
 }
+
+bool createDirectorySymlink(const QString &target, const QString &link)
+{
+    auto error = std::error_code{};
+    std::filesystem::create_directory_symlink(OCC::FileSystem::toFilesystemPath(target), OCC::FileSystem::toFilesystemPath(link), error);
+    return !error;
+}
+
+#ifdef Q_OS_WIN
+bool createDirectoryJunction(const QString &target, const QString &link)
+{
+    return QProcess::execute(u"cmd"_s, {u"/c"_s, u"mklink"_s, u"/J"_s, QDir::toNativeSeparators(link), QDir::toNativeSeparators(target)}) == 0;
+}
+#endif

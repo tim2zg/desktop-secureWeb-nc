@@ -279,6 +279,11 @@ void SyncJournalDb::commitTransaction()
     if (_transaction == 1) {
         if (!_db.commit()) {
             qCWarning(lcDb) << "ERROR committing to the database:" << _db.error();
+            // SQLite counts rolled-back writes in the connection's change counter.
+            _totalChangesAfterStaleFlagsCleanup.reset();
+            if (const auto connection = _db.sqliteDb(); !connection || sqlite3_get_autocommit(connection)) {
+                _transaction = 0;
+            }
             return;
         }
         _transaction = 0;
@@ -327,6 +332,7 @@ bool SyncJournalDb::checkConnect()
         qCWarning(lcDb) << "Error opening the db:" << error;
         return false;
     }
+    _totalChangesAfterStaleFlagsCleanup.reset();
 
     if (!QFile::exists(_dbFile)) {
         qCWarning(lcDb) << "Database file" << _dbFile << "does not exist";
@@ -641,6 +647,8 @@ bool SyncJournalDb::checkConnect()
         }
     }
 
+    // Release the read lock before schema updates can drop indexes.
+    versionQuery.reset_and_clear_bindings();
     commitInternal(QStringLiteral("checkConnect"));
 
     bool rc = updateDatabaseStructure();
@@ -802,12 +810,16 @@ bool SyncJournalDb::updateMetadataTableStructure()
 
     if (true) {
         SqlQuery query(_db);
+        query.prepare("DROP INDEX IF EXISTS metadata_unique_inode;");
+        if (!query.exec()) {
+            return sqlFail(u"updateMetadataTableStructure: drop unique inode index"_s, query);
+        }
         query.prepare("CREATE INDEX IF NOT EXISTS metadata_inode ON metadata(inode);");
         if (!query.exec()) {
             sqlFail(QStringLiteral("updateMetadataTableStructure: create index inode"), query);
             re = false;
         }
-        commitInternal(QStringLiteral("update database structure: add inode index"));
+        commitInternal(u"update database structure: update inode indexes"_s);
     }
 
     if (true) {
@@ -1791,7 +1803,13 @@ bool SyncJournalDb::updateLocalMetadata(const QString &filename,
     return true;
 }
 
-bool SyncJournalDb::hasFileIds(const QList<qint64> &fileIds)
+QByteArray SyncJournalDb::formatDavFileIdPrefix(qint64 fileId)
+{
+    static constexpr auto minimumDavFileIdWidth = 8;
+    return u"%1"_s.arg(fileId, minimumDavFileIdWidth, 10, '0'_L1).toLatin1();
+}
+
+bool SyncJournalDb::hasFileIds(const QList<qint64> &fileIds, const QByteArray &instanceId)
 {
     if (fileIds.isEmpty()) {
         // no need to check the db if no file id matches
@@ -1804,30 +1822,21 @@ bool SyncJournalDb::hasFileIds(const QList<qint64> &fileIds)
         return false;
     }
 
-    // quick workaround for looking up pure numeric file IDs: cast it to integer
-    //
-    // using `IN` with a list of IDs does not allow for a prepared query: the execution plan
-    // would be different depending on the amount of elements as each element is added to a
-    // temporary table one-by-one.  with `json_each()`, all that changes is one string
-    // parameter which is perfect for creating a prepared query :)
-    const auto query = _queryManager.get(
-        PreparedSqlQueryManager::HasFileIdQuery,
-        "SELECT 1 FROM metadata, json_each(?1) file_ids WHERE CAST(metadata.fileid AS INTEGER) = CAST(file_ids.value AS INTEGER) LIMIT 1;"_ba,
-        _db
-    );
+    // Compare complete DAV IDs because the instance ID can start with digits.
+    // json_each() lets the prepared query accept a variable number of IDs.
+    const auto query = _queryManager.get(PreparedSqlQueryManager::HasFileIdQuery,
+                                         "SELECT 1 FROM metadata, json_each(?1) file_ids WHERE metadata.fileid = file_ids.value LIMIT 1;"_ba,
+                                         _db);
     if (!query) {
         qCWarning(lcDb) << "database error:" << query->error();
         return false;
     }
 
-    // we have a prepared query, so let's build up a JSON array of file IDs to check for.
-    // Strings are used here to avoid any surprises during serialisation: JSON only really
-    // has a double type, and who knows when the representation changes to the +e* variant.
-    QJsonArray fileIdStrings = {};
-    for (const auto &fileId : fileIds) {
-        fileIdStrings.append(QString::number(fileId));
+    auto davFileIds = QJsonArray{};
+    for (const auto fileId : fileIds) {
+        davFileIds.append(QString::fromUtf8(formatDavFileIdPrefix(fileId) + instanceId));
     }
-    const auto fileIdsParameter = QJsonDocument(fileIdStrings).toJson(QJsonDocument::Compact);
+    const auto fileIdsParameter = QJsonDocument(davFileIds).toJson(QJsonDocument::Compact);
     query->bindValue(1, fileIdsParameter);
 
     if (!query->exec()) {
@@ -2227,10 +2236,16 @@ void SyncJournalDb::deleteStaleFlagsEntries()
         return;
     }
 
+    if (_totalChangesAfterStaleFlagsCleanup == sqlite3_total_changes(_db.sqliteDb())) {
+        return;
+    }
+
     SqlQuery delQuery("DELETE FROM flags WHERE path != '' AND path NOT IN (SELECT path from metadata);", _db);
     if (!delQuery.exec()) {
         sqlFail(QStringLiteral("deleteStaleFlagsEntries"), delQuery);
+        return;
     }
+    _totalChangesAfterStaleFlagsCleanup = sqlite3_total_changes(_db.sqliteDb());
 }
 
 int SyncJournalDb::errorBlackListEntryCount()
@@ -2656,30 +2671,34 @@ QByteArray SyncJournalDb::dataFingerprint()
 {
     QMutexLocker locker(&_mutex);
     if (!checkConnect()) {
-        return QByteArray();
+        return {};
+    }
+    return readDataFingerprint().value_or(QByteArray{});
+}
+
+std::optional<QByteArray> SyncJournalDb::readDataFingerprint()
+{
+    const auto query = _queryManager.get(PreparedSqlQueryManager::GetDataFingerprintQuery, "SELECT fingerprint FROM datafingerprint"_ba, _db);
+    if (!query || !query->exec()) {
+        return std::nullopt;
     }
 
-    const auto query = _queryManager.get(PreparedSqlQueryManager::GetDataFingerprintQuery, QByteArrayLiteral("SELECT fingerprint FROM datafingerprint"), _db);
-    if (!query) {
-        qCWarning(lcDb) << "database error:" << query->error();
-        return QByteArray();
+    const auto row = query->next();
+    if (!row.ok) {
+        return std::nullopt;
     }
-
-    if (!query->exec()) {
-        qCWarning(lcDb) << "database error:" << query->error();
-        return QByteArray();
-    }
-
-    if (!query->next().hasData) {
-        return QByteArray();
-    }
-    return query->baValue(0);
+    return row.hasData ? query->baValue(0) : QByteArray{};
 }
 
 void SyncJournalDb::setDataFingerprint(const QByteArray &dataFingerprint)
 {
     QMutexLocker locker(&_mutex);
     if (!checkConnect()) {
+        return;
+    }
+
+    const auto storedFingerprint = readDataFingerprint();
+    if (storedFingerprint && *storedFingerprint == dataFingerprint) {
         return;
     }
 

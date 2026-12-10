@@ -39,11 +39,30 @@ constexpr auto defaultRecentActivityPreviewCount = 5;
 
 namespace {
 
-struct RecentActivityPreviewItem {
-    int row = -1;
-    Activity activity;
-};
+// Newest first; equal times keep the list order
+void sortRowsNewestFirst(QList<int> &rows, const ActivityList &activities)
+{
+    std::sort(rows.begin(), rows.end(), [&activities](const int left, const int right) {
+        const auto &leftDateTime = activities.at(left)._dateTime;
+        const auto &rightDateTime = activities.at(right)._dateTime;
+        if (leftDateTime != rightDateTime) {
+            return leftDateTime > rightDateTime;
+        }
+        return left < right;
+    });
+}
 
+QVariantList withRelativePreviewTimes(QVariantList previews)
+{
+    const auto now = QDateTime::currentDateTimeUtc();
+    for (auto &entry : previews) {
+        auto preview = entry.toMap();
+        auto &dateTime = preview[u"dateTime"_s];
+        dateTime = dateTime.isValid() ? Utility::timeAgoInWords(dateTime.toDateTime().toLocalTime(), now) : QString{};
+        entry = std::move(preview);
+    }
+    return previews;
+}
 }
 
 ActivityListModel::ActivityListModel(QObject *parent)
@@ -366,6 +385,8 @@ QVariant ActivityListModel::data(const QModelIndex &index, int role) const
     case PointInTimeRole:
         //return a._id == -1 ? "" : QString("%1 - %2").arg(Utility::timeAgoInWords(a._dateTime.toLocalTime()), a._dateTime.toLocalTime().toString(Qt::DefaultLocaleShortDate));
         return activity._id == -1 ? "" : Utility::timeAgoInWords(activity._dateTime.toLocalTime());
+    case PreviewTimestampRole:
+        return activity._id == -1 ? QVariant{} : QVariant{activity._dateTime};
     case AccountConnectedRole:
         return (accountState && accountState->isConnected());
     case DisplayActions:
@@ -434,108 +455,112 @@ QVariantList ActivityListModel::recentActivityPreviewData(const int limit) const
         result = buildRecentActivityPreviewData(limit);
     }
 
-    return result;
+    return withRelativePreviewTimes(std::move(result));
 }
 
 QVariantList ActivityListModel::notificationPreviewData() const
 {
-    return _notificationPreviewData;
+    return withRelativePreviewTimes(_notificationPreviewData);
 }
 
 QVariantList ActivityListModel::buildRecentActivityPreviewData(const int limit) const
 {
-    auto recentActivities = QVariantList{};
+    return recentActivityPreviewDataForRows(selectRecentActivityPreviewRows(recentActivityPreviewCandidateRows(), limit));
+}
 
-    if (limit <= 0) {
-        return recentActivities;
-    }
-
-    auto candidates = QVector<RecentActivityPreviewItem>{};
-    candidates.reserve(_finalList.size());
-
-    for (auto row = 0; row < _finalList.size(); ++row) {
-        const auto activity = _finalList.at(row);
-        if (activity.isRecentActivityPreviewCandidate()) {
-            candidates.push_back({row, activity});
+QList<int> ActivityListModel::recentActivityPreviewCandidateRows(const qsizetype firstRow) const
+{
+    auto rows = QList<int>{};
+    for (auto row = firstRow; row < _finalList.size(); ++row) {
+        if (_finalList.at(row).isRecentActivityPreviewCandidate()) {
+            rows.push_back(static_cast<int>(row));
         }
     }
+    return rows;
+}
 
-    std::stable_sort(candidates.begin(), candidates.end(), [](const auto &left, const auto &right) {
-        return left.activity._dateTime > right.activity._dateTime;
-    });
+QList<int> ActivityListModel::selectRecentActivityPreviewRows(QList<int> candidateRows, const int limit) const
+{
+    auto rows = QList<int>{};
+    if (limit <= 0) {
+        return rows;
+    }
 
-    for (const auto &candidate : std::as_const(candidates)) {
-        const auto previewText = candidate.activity.recentActivityPreviewText();
-        if (previewText.title.isEmpty()) {
+    sortRowsNewestFirst(candidateRows, _finalList);
+    for (const auto row : std::as_const(candidateRows)) {
+        if (_finalList.at(row).recentActivityPreviewText().title.isEmpty()) {
             continue;
         }
 
-        const auto modelIndex = index(candidate.row);
+        rows.push_back(row);
+        if (rows.size() >= limit) {
+            break;
+        }
+    }
+    return rows;
+}
+
+QVariantList ActivityListModel::recentActivityPreviewDataForRows(const QList<int> &rows) const
+{
+    auto recentActivities = QVariantList{};
+    for (const auto row : rows) {
+        const auto &activity = _finalList.at(row);
+        const auto previewText = activity.recentActivityPreviewText();
+        const auto modelIndex = index(row);
         recentActivities.push_back(QVariantMap{
             {QStringLiteral("title"), previewText.title},
             {QStringLiteral("subtitle"), previewText.subtitle},
             {QStringLiteral("icon"), data(modelIndex, IconRole).toString()},
-            {QStringLiteral("systemIconName"), candidate.activity.recentActivitySystemIconName()},
-            {QStringLiteral("dateTime"), data(modelIndex, PointInTimeRole).toString()},
-            {QStringLiteral("activityIndex"), candidate.row},
+            {QStringLiteral("systemIconName"), activity.recentActivitySystemIconName()},
+            {u"dateTime"_s, data(modelIndex, PreviewTimestampRole)},
+            {QStringLiteral("activityIndex"), row},
         });
-
-        if (recentActivities.size() >= limit) {
-            break;
-        }
     }
-
     return recentActivities;
 }
 
 QVariantList ActivityListModel::buildNotificationPreviewData() const
 {
-    auto candidates = QVector<RecentActivityPreviewItem>{};
-    candidates.reserve(_finalList.size());
-
+    auto candidateRows = QList<int>{};
     for (auto row = 0; row < _finalList.size(); ++row) {
-        const auto activity = _finalList.at(row);
-        if (activity.isNotificationPreviewCandidate()) {
-            candidates.push_back({row, activity});
+        if (_finalList.at(row).isNotificationPreviewCandidate()) {
+            candidateRows.push_back(row);
         }
     }
 
-    std::stable_sort(candidates.begin(), candidates.end(), [](const auto &left, const auto &right) {
-        return left.activity._dateTime > right.activity._dateTime;
-    });
+    sortRowsNewestFirst(candidateRows, _finalList);
 
     auto notifications = QVariantList{};
-    for (const auto &candidate : std::as_const(candidates)) {
-        auto title = candidate.activity.compactNotificationTitle();
+    for (const auto row : std::as_const(candidateRows)) {
+        const auto &activity = _finalList.at(row);
+        auto title = activity.compactNotificationTitle();
         auto subtitle = QString{};
-        auto systemIconName = candidate.activity.recentActivitySystemIconName();
-        if (candidate.activity._objectType == QStringLiteral("chat")
-            && candidate.activity._subjectRichParameters.contains(QStringLiteral("user"))) {
-            const auto user = candidate.activity._subjectRichParameters.value(QStringLiteral("user")).value<Activity::RichSubjectParameter>();
-            if (!user.name.isEmpty() && !candidate.activity._message.isEmpty()) {
+        auto systemIconName = activity.recentActivitySystemIconName();
+        if (activity._objectType == QStringLiteral("chat") && activity._subjectRichParameters.contains(QStringLiteral("user"))) {
+            const auto user = activity._subjectRichParameters.value(QStringLiteral("user")).value<Activity::RichSubjectParameter>();
+            if (!user.name.isEmpty() && !activity._message.isEmpty()) {
                 title = user.name;
-                subtitle = candidate.activity._message;
+                subtitle = activity._message;
             }
         }
-        if (candidate.activity._objectType == QStringLiteral("chat")
-            || candidate.activity._objectType == QStringLiteral("room")) {
+        if (activity._objectType == QStringLiteral("chat") || activity._objectType == QStringLiteral("room")) {
             systemIconName = QStringLiteral("message");
         }
         if (title.isEmpty()) {
             continue;
         }
 
-        const auto modelIndex = index(candidate.row);
-        const auto actions = candidate.activity.notificationPreviewActions();
+        const auto modelIndex = index(row);
+        const auto actions = activity.notificationPreviewActions();
         notifications.push_back(QVariantMap{
             {QStringLiteral("title"), title},
             {QStringLiteral("subtitle"), subtitle},
             {QStringLiteral("icon"), data(modelIndex, IconRole).toString()},
             {QStringLiteral("systemIconName"), systemIconName},
-            {QStringLiteral("dateTime"), data(modelIndex, PointInTimeRole).toString()},
-            {QStringLiteral("activityIndex"), candidate.row},
-            {QStringLiteral("opensSettings"), candidate.activity._type == Activity::OpenSettingsNotificationType},
-            {QStringLiteral("canDismiss"), candidate.activity.isDismissableActivity()},
+            {u"dateTime"_s, data(modelIndex, PreviewTimestampRole)},
+            {QStringLiteral("activityIndex"), row},
+            {QStringLiteral("opensSettings"), activity._type == Activity::OpenSettingsNotificationType},
+            {QStringLiteral("canDismiss"), activity.isDismissableActivity()},
             {QStringLiteral("actions"), actions},
         });
     }
@@ -543,19 +568,29 @@ QVariantList ActivityListModel::buildNotificationPreviewData() const
     return notifications;
 }
 
-void ActivityListModel::refreshPreviewData()
+void ActivityListModel::setRecentActivityPreviewRows(const QList<int> &rows)
 {
-    const auto recentActivityPreviewData = buildRecentActivityPreviewData(5);
+    _recentActivityPreviewRows = rows;
+    const auto recentActivityPreviewData = recentActivityPreviewDataForRows(rows);
     if (_recentActivityPreviewData != recentActivityPreviewData) {
         _recentActivityPreviewData = recentActivityPreviewData;
         Q_EMIT recentActivityPreviewDataChanged();
     }
+}
 
+void ActivityListModel::refreshNotificationPreviewData()
+{
     const auto notificationPreviewData = buildNotificationPreviewData();
     if (_notificationPreviewData != notificationPreviewData) {
         _notificationPreviewData = notificationPreviewData;
         Q_EMIT notificationPreviewDataChanged();
     }
+}
+
+void ActivityListModel::refreshPreviewData()
+{
+    setRecentActivityPreviewRows(selectRecentActivityPreviewRows(recentActivityPreviewCandidateRows(), defaultRecentActivityPreviewCount));
+    refreshNotificationPreviewData();
 }
 
 bool ActivityListModel::canFetchMore(const QModelIndex &) const
@@ -727,7 +762,17 @@ void ActivityListModel::addEntriesToActivityList(const ActivityList &activityLis
     }
     endInsertRows();
     setHasSyncConflicts(!_conflictsList.isEmpty());
-    refreshPreviewData();
+    // Appended rows do not move the previewed ones, so only a new preview candidate can change the previews.
+    // The newest recent activities are among the ones already previewed and the appended candidates,
+    // which keeps adding a synced file independent of the list length.
+    if (const auto appendedCandidateRows = recentActivityPreviewCandidateRows(startRow); !appendedCandidateRows.isEmpty()) {
+        setRecentActivityPreviewRows(selectRecentActivityPreviewRows(_recentActivityPreviewRows + appendedCandidateRows, defaultRecentActivityPreviewCount));
+    }
+    if (std::ranges::any_of(filteredList, [](const auto &activity) {
+            return activity.isNotificationPreviewCandidate();
+        })) {
+        refreshNotificationPreviewData();
+    }
     Q_EMIT activityListChanged();
 }
 
@@ -766,7 +811,12 @@ void ActivityListModel::addErrorToActivityList(const Activity &activity, const E
         break;
     }
 
-    if (shouldAddError) {
+    // Each sync reports its errors again, e.g. every ignored file
+    const auto isAlreadyListed = std::ranges::any_of(_notificationErrorsLists, [&activity](const auto &listedError) {
+        return listedError == activity && listedError._folder == activity._folder;
+    });
+
+    if (shouldAddError && !isAlreadyListed) {
         qCWarning(lcActivity) << "Error successfully added to the notification list: " << type << activity._message << activity._subject << activity._syncResultStatus << activity._syncFileItemStatus;
         auto modifiedActivity = activity;
         if (type == ErrorType::NetworkError) {
@@ -804,35 +854,50 @@ void ActivityListModel::removeActivityFromActivityList(int row)
 
 void ActivityListModel::removeActivityFromActivityList(const Activity &activity)
 {
-    const auto index = _finalList.indexOf(activity);
-    const auto activityWasRemoved = index != -1;
-    if (index != -1) {
-        beginRemoveRows({}, index, index);
-        _finalList.removeAt(index);
+    removeActivitiesFromActivityList({activity});
+}
+
+void ActivityListModel::removeActivitiesFromActivityList(const ActivityList &activities)
+{
+    if (activities.isEmpty()) {
+        return;
+    }
+
+    const auto shouldRemove = [&activities](const Activity &activity) {
+        return activities.contains(activity);
+    };
+
+    // Remove adjacent rows in one go
+    auto removedAny = false;
+    for (auto first = qsizetype{0}; first < _finalList.size();) {
+        if (!shouldRemove(_finalList.at(first))) {
+            ++first;
+            continue;
+        }
+
+        auto last = first;
+        while (last + 1 < _finalList.size() && shouldRemove(_finalList.at(last + 1))) {
+            ++last;
+        }
+
+        beginRemoveRows({}, static_cast<int>(first), static_cast<int>(last));
+        _finalList.remove(first, last - first + 1);
         endRemoveRows();
+        removedAny = true;
     }
 
-    if (activity._syncFileItemStatus == SyncFileItem::Conflict) {
-        _conflictsList.removeOne(activity);
-    }
+    _notificationErrorsLists.removeIf(shouldRemove);
+    _conflictsList.removeIf(shouldRemove);
+    for (const auto &activity : activities) {
+        if (activity._type != Activity::NotificationType) {
+            continue;
+        }
 
-    if (activity._type == Activity::NotificationType) {
         _activeNotificationIds.remove(activity._id);
     }
 
-    if (activity._type != Activity::ActivityType &&
-        activity._type != Activity::DummyFetchingActivityType &&
-        activity._type != Activity::DummyMoreActivitiesAvailableType &&
-        activity._type != Activity::NotificationType &&
-        activity._type != Activity::OpenSettingsNotificationType) {
-
-        const auto notificationErrorsListIndex = _notificationErrorsLists.indexOf(activity);
-        if (notificationErrorsListIndex != -1) {
-            _notificationErrorsLists.removeAt(notificationErrorsListIndex);
-        }
-    }
-
-    if (activityWasRemoved) {
+    // Rebuilding the previews scans the whole list, so it is done once for all removed activities
+    if (removedAny) {
         setHasSyncConflicts(!_conflictsList.isEmpty());
         refreshPreviewData();
         Q_EMIT activityListChanged();

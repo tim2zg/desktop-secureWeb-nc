@@ -9,8 +9,10 @@
 
 #include "syncenginetestutils.h"
 
+#include "common/filesystembase.h"
 #include "common/vfs.h"
 #include "openfilemanager.h"
+#include "owncloudpropagator.h"
 #include "syncengine.h"
 #include "vfs/cfapi/cfapiwrapper.h"
 
@@ -1384,6 +1386,137 @@ private Q_SLOTS:
 
         const auto localFileLocked = QFileInfo{fakeFolder.localPath() + u"A/a1"};
         QVERIFY(!localFileLocked.isWritable());
+    }
+
+    void testPlaceholdersAreNotTreatedAsSymlinks_data()
+    {
+        QTest::addColumn<bool>("fullLocalDiscovery");
+
+        QTest::newRow("partial local discovery") << false;
+        QTest::newRow("full local discovery") << true;
+    }
+
+    void testPlaceholdersAreNotTreatedAsSymlinks()
+    {
+        QFETCH(bool, fullLocalDiscovery);
+
+        // A folder created after enabling VFS stays virtual and discovery would not enter it.
+        FakeFolder fakeFolder{FileInfo{QString{}, {FileInfo{u"A"_s}}}};
+        setupVfs(fakeFolder);
+        ItemCompletedSpy completeSpy(fakeFolder);
+
+        const auto syncOnce = [&] {
+            completeSpy.clear();
+            fakeFolder.syncEngine().setLocalDiscoveryOptions(fullLocalDiscovery ? LocalDiscoveryStyle::FilesystemOnly
+                                                                                : LocalDiscoveryStyle::DatabaseAndFilesystem);
+            return fakeFolder.syncOnce();
+        };
+        const auto verifyNotIgnoredAsSymlink = [&](const QString &path) {
+            QVERIFY(!FileSystem::isSymLink(fakeFolder.localPath() + path));
+            QVERIFY(!FileSystem::pathContainsSymlink(fakeFolder.localPath(), path));
+            QCOMPARE_NE(completeSpy.findItem(path)->_errorString, OwncloudPropagator::symlinkNotSupportedMessage());
+        };
+
+        fakeFolder.remoteModifier().insert(u"file1"_s, 64);
+        fakeFolder.remoteModifier().insert(u"A/a1"_s, 64);
+        QVERIFY(syncOnce());
+
+        // The placeholders are reparse points, which is what could be mistaken for a link
+        CFVERIFY_VIRTUAL(fakeFolder, "file1");
+        CFVERIFY_VIRTUAL(fakeFolder, "A/a1");
+        QVERIFY(cfapi::findPlaceholderInfo(fakeFolder.localPath() + u"file1"_s));
+        QVERIFY(cfapi::findPlaceholderInfo(fakeFolder.localPath() + u"A"_s));
+        QVERIFY(cfapi::findPlaceholderInfo(fakeFolder.localPath() + u"A/a1"_s));
+        verifyNotIgnoredAsSymlink(u"file1"_s);
+        verifyNotIgnoredAsSymlink(u"A"_s);
+        verifyNotIgnoredAsSymlink(u"A/a1"_s);
+
+        // Remote changes below a placeholder folder still reach it
+        fakeFolder.remoteModifier().appendByte(u"A/a1"_s);
+        fakeFolder.remoteModifier().insert(u"A/a2"_s, 64);
+        QVERIFY(syncOnce());
+        CFVERIFY_VIRTUAL(fakeFolder, "A/a1");
+        CFVERIFY_VIRTUAL(fakeFolder, "A/a2");
+        QCOMPARE(dbRecord(fakeFolder, u"A/a1"_s)._fileSize, 65);
+        verifyNotIgnoredAsSymlink(u"A/a1"_s);
+        verifyNotIgnoredAsSymlink(u"A/a2"_s);
+
+        // Hydrating a placeholder writes into it
+        triggerDownload(fakeFolder, "A/a1");
+        QVERIFY(syncOnce());
+        CFVERIFY_NONVIRTUAL(fakeFolder, "A/a1");
+        QCOMPARE(QFileInfo(fakeFolder.localPath() + u"A/a1"_s).size(), 65);
+        verifyNotIgnoredAsSymlink(u"A/a1"_s);
+
+        // Removing a placeholder folder on the server removes it locally
+        fakeFolder.remoteModifier().remove(u"A"_s);
+        QVERIFY(syncOnce());
+        CFVERIFY_GONE(fakeFolder, "A/a1");
+        CFVERIFY_GONE(fakeFolder, "A/a2");
+        CFVERIFY_GONE(fakeFolder, "A");
+        CFVERIFY_VIRTUAL(fakeFolder, "file1");
+    }
+
+    void testRemoteDeleteMixedDirectoryWithTrashEnabled()
+    {
+        // Start with an existing directory so its children are discoverable after VFS is enabled.
+        const auto directory = u"A"_s;
+        const auto onlineOnlyFile = u"A/online.txt"_s;
+        const auto downloadedFile = u"A/downloaded.txt"_s;
+        const auto unrelatedFile = u"keep.txt"_s;
+        auto fakeFolder = FakeFolder{FileInfo{QString{}, {FileInfo{directory}, FileInfo{unrelatedFile, 1}}}};
+        setupVfs(fakeFolder);
+
+        fakeFolder.remoteModifier().insert(onlineOnlyFile);
+        fakeFolder.remoteModifier().insert(downloadedFile);
+        QVERIFY(fakeFolder.syncOnce());
+        CFVERIFY_VIRTUAL(fakeFolder, onlineOnlyFile);
+        CFVERIFY_VIRTUAL(fakeFolder, downloadedFile);
+
+        triggerDownload(fakeFolder, downloadedFile.toUtf8());
+        QVERIFY(fakeFolder.syncOnce());
+        CFVERIFY_VIRTUAL(fakeFolder, onlineOnlyFile);
+        CFVERIFY_NONVIRTUAL(fakeFolder, downloadedFile);
+
+        QVERIFY(dbRecord(fakeFolder, directory).isValid());
+
+        auto syncOptions = fakeFolder.syncEngine().syncOptions();
+        syncOptions._moveFilesToTrash = true;
+        fakeFolder.syncEngine().setSyncOptions(syncOptions);
+
+        auto completed = ItemCompletedSpy{fakeFolder};
+        fakeFolder.remoteModifier().remove(directory);
+        QVERIFY(fakeFolder.syncOnce());
+        QCOMPARE(completed.findItem(directory)->_status, SyncFileItem::Success);
+        CFVERIFY_GONE(fakeFolder, directory);
+        CFVERIFY_GONE(fakeFolder, onlineOnlyFile);
+        CFVERIFY_GONE(fakeFolder, downloadedFile);
+        CFVERIFY_NONVIRTUAL(fakeFolder, unrelatedFile);
+    }
+
+    void testFolderReplacedByJunctionBeforePropagation()
+    {
+        FakeFolder fakeFolder{FileInfo{QString{}, {FileInfo{u"A"_s}}}};
+        setupVfs(fakeFolder);
+
+        // cmd inside the sync root waits on a population callback that needs this blocked thread.
+        QTemporaryDir outside;
+        QTemporaryDir staging;
+        const auto junction = staging.filePath(u"A"_s);
+        QVERIFY(createDirectoryJunction(outside.path(), junction));
+
+        const auto localFolder = fakeFolder.localPath() + u"A"_s;
+        connect(&fakeFolder.syncEngine(), &SyncEngine::aboutToPropagate, this, [&] {
+            QVERIFY(QDir(localFolder).removeRecursively());
+            QVERIFY(QDir().rename(junction, localFolder));
+        });
+
+        fakeFolder.remoteModifier().insert(u"A/new"_s);
+        ItemCompletedSpy completeSpy(fakeFolder);
+        QVERIFY(fakeFolder.syncOnce());
+
+        QVERIFY(QDir(outside.path()).isEmpty(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System));
+        QCOMPARE(completeSpy.findItem(u"A/new"_s)->_status, SyncFileItem::FileIgnored);
     }
 
     void testLinkFileDownload()

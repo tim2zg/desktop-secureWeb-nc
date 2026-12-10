@@ -23,6 +23,7 @@ public struct FileProviderDomainDefaults {
         case lastSeenExtensionVersion
         case debugLoggingEnabled
         case blockSync
+        case latestSeenDatabaseVersion
     }
 
     ///
@@ -32,9 +33,27 @@ public struct FileProviderDomainDefaults {
 
     let logger: FileProviderLogger
 
-    public init(identifier: NSFileProviderDomainIdentifier, log: any FileProviderLogging) {
+    ///
+    /// The store of the per-domain settings.
+    ///
+    let domainDefaults: UserDefaults
+    /// The store of settings shared by all File Provider domains.
+    let globalDefaults: UserDefaults
+
+    public init(identifier: NSFileProviderDomainIdentifier, log: any FileProviderLogging, defaults: UserDefaults = .standard) {
+        self.init(identifier: identifier, log: log, domainDefaults: defaults, globalDefaults: .standard)
+    }
+
+    init(
+        identifier: NSFileProviderDomainIdentifier,
+        log: any FileProviderLogging,
+        domainDefaults: UserDefaults = .standard,
+        globalDefaults: UserDefaults
+    ) {
         self.identifier = identifier
         logger = FileProviderLogger(category: "FileProviderDomainDefaults", log: log)
+        self.domainDefaults = domainDefaults
+        self.globalDefaults = globalDefaults
     }
 
     ///
@@ -42,20 +61,37 @@ public struct FileProviderDomainDefaults {
     ///
     private var internalConfig: [String: Any] {
         get {
-            let defaults = UserDefaults.standard
-
-            if let settings = defaults.dictionary(forKey: identifier.rawValue) {
+            if let settings = domainDefaults.dictionary(forKey: identifier.rawValue) {
                 return settings
             }
 
             let dictionary: [String: Any] = [:]
-            defaults.setValue(dictionary, forKey: identifier.rawValue)
+            domainDefaults.setValue(dictionary, forKey: identifier.rawValue)
 
             return dictionary
         }
 
         set {
-            UserDefaults.standard.setValue(newValue, forKey: identifier.rawValue)
+            domainDefaults.setValue(newValue, forKey: identifier.rawValue)
+        }
+    }
+
+    ///
+    /// The highest ``StoreVersion`` which has opened this domain's metadata database.
+    ///
+    /// The value only grows while builds move forward. A build which finds a value above its own ``StoreVersion/current`` is a downgrade and sets the database up from scratch instead of misreading a newer format (nextcloud/desktop#9046).
+    ///
+    public var latestSeenDatabaseVersion: Int? {
+        get {
+            internalConfig[ConfigKey.latestSeenDatabaseVersion.rawValue] as? Int
+        }
+
+        set {
+            if let newValue {
+                internalConfig[ConfigKey.latestSeenDatabaseVersion.rawValue] = newValue
+            } else {
+                internalConfig.removeValue(forKey: ConfigKey.latestSeenDatabaseVersion.rawValue)
+            }
         }
     }
 
@@ -230,7 +266,7 @@ public struct FileProviderDomainDefaults {
         get {
             let key = ConfigKey.blockSync.rawValue
 
-            guard let value = UserDefaults.standard.object(forKey: key) as? Bool else {
+            guard let value = globalDefaults.object(forKey: key) as? Bool else {
                 logger.debug("No existing value for \"blockSync\" (process-global) found.")
                 return nil
             }
@@ -245,12 +281,12 @@ public struct FileProviderDomainDefaults {
 
             guard let newValue else {
                 logger.debug("Removing key \"blockSync\" (process-global) because the new value is nil.")
-                UserDefaults.standard.removeObject(forKey: key)
+                globalDefaults.removeObject(forKey: key)
 
                 return
             }
 
-            UserDefaults.standard.set(newValue, forKey: key)
+            globalDefaults.set(newValue, forKey: key)
         }
     }
 }

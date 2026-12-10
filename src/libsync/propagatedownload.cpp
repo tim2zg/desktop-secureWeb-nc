@@ -447,6 +447,13 @@ void PropagateDownloadFile::start()
     if (propagator()->_abortRequested) {
         return;
     }
+
+    if (propagator()->localPathContainsSymlink(_item->_file)) {
+        qCWarning(lcPropagateDownload) << "Do not download through a symlink" << _item->_file;
+        done(SyncFileItem::FileIgnored, OwncloudPropagator::symlinkNotSupportedMessage(), ErrorCategory::NoError);
+        return;
+    }
+
     _isEncrypted = false;
 
     qCDebug(lcPropagateDownload) << _item->_file << propagator()->_activeJobList.count();
@@ -604,9 +611,12 @@ void PropagateDownloadFile::conflictChecksumComputed(const QByteArray &checksumT
         // Apply the server mtime locally if necessary, ensuring the journal
         // and local mtimes end up identical
         auto fn = propagator()->fullLocalPath(_item->_file);
-        Q_ASSERT(_item->_modtime > 0);
         if (_item->_modtime <= 0) {
             qCWarning(lcPropagateDownload()) << "invalid modified time" << _item->_file << _item->_modtime;
+            //: %1 is the path of the file in the sync folder, e.g. "Documents/report.pdf"
+            done(SyncFileItem::NormalError,
+                 tr("File %1 has invalid modified time reported by server. Do not save it.").arg(QDir::toNativeSeparators(_item->_file)),
+                 ErrorCategory::GenericError);
             return;
         }
         if (_item->_modtime != _item->_previousModtime) {
@@ -616,9 +626,10 @@ void PropagateDownloadFile::conflictChecksumComputed(const QByteArray &checksumT
             Q_EMIT propagator()->touchedFile(fn);
         }
         _item->_modtime = FileSystem::getModTime(fn);
-        Q_ASSERT(_item->_modtime > 0);
         if (_item->_modtime <= 0) {
             qCWarning(lcPropagateDownload()) << "invalid modified time" << _item->_file << _item->_modtime;
+            propagator()->_anotherSyncNeeded = true;
+            done(SyncFileItem::SoftError, tr("File has changed since discovery"), ErrorCategory::GenericError);
             return;
         }
         updateMetadata(/*isConflict=*/false);
@@ -1147,8 +1158,24 @@ void PropagateDownloadFile::downloadFinished()
 {
     ASSERT(!_tmpFile.isOpen());
     const auto filename = propagator()->fullLocalPath(_item->_file);
+
+    if (propagator()->localPathContainsSymlink(_item->_file.section(u'/', 0, -2))) {
+        qCWarning(lcPropagateDownload) << "Do not move the downloaded file through a symlink" << _item->_file;
+        // The parent folder now leads outside the sync folder, so its permissions are not ours to restore.
+        _needParentFolderRestorePermissions = false;
+        done(SyncFileItem::FileIgnored, OwncloudPropagator::symlinkNotSupportedMessage(), ErrorCategory::NoError);
+        return;
+    }
+
     // A sibling download may have restored read-only permissions during checksum calculation.
     makeParentFolderModifiable(filename);
+
+    if (FileSystem::isSymLink(filename)) {
+        qCWarning(lcPropagateDownload) << "Do not move the downloaded file through a symlink" << _item->_file;
+        FileSystem::remove(_tmpFile.fileName());
+        done(SyncFileItem::FileIgnored, OwncloudPropagator::symlinkNotSupportedMessage(), ErrorCategory::NoError);
+        return;
+    }
 
     if (_item->_modtime <= 0) {
         FileSystem::remove(_tmpFile.fileName());

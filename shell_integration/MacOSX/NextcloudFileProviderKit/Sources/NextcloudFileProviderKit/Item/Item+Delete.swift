@@ -4,7 +4,6 @@
 @preconcurrency import FileProvider
 import Foundation
 import NextcloudKit
-import RealmSwift
 
 public extension Item {
     /// > Note: The trashing parameter does not affect whether the server will trash this or not.
@@ -14,6 +13,30 @@ public extension Item {
         trashing: Bool = false,
         options: NSFileProviderDeleteItemOptions = [.recursive],
         domain: NSFileProviderDomain? = nil,
+        ignoredFiles: IgnoredFilesMatcher? = nil,
+        dbManager: FilesDatabaseManager
+    ) async -> Error? {
+        let ocId = itemIdentifier.rawValue
+        guard dbManager.beginItemModification(ocId: ocId) else {
+            return metadata.isPendingConflictCopy ? NSFileProviderError(.cannotSynchronize) : CocoaError(.fileWriteUnknown)
+        }
+        defer { dbManager.endItemModification(ocId: ocId) }
+        return await deleteWhileModifying(
+            trashing: trashing,
+            options: options,
+            domain: domain,
+            ignoredFiles: ignoredFiles,
+            dbManager: dbManager
+        )
+    }
+
+    /// Delete an item after the caller has reserved it with `beginItemModification`.
+    /// A move to the trash already owns that reservation through `modify()`.
+    /// For a standalone delete, call `delete()` to acquire and release it.
+    internal func deleteWhileModifying(
+        trashing: Bool,
+        options: NSFileProviderDeleteItemOptions = [.recursive],
+        domain: NSFileProviderDomain?,
         ignoredFiles: IgnoredFilesMatcher? = nil,
         dbManager: FilesDatabaseManager
     ) async -> Error? {
@@ -39,14 +62,78 @@ public extension Item {
         }
 
         let ocId = itemIdentifier.rawValue
+        guard let current = dbManager.itemMetadata(ocId: ocId) else {
+            return NSFileProviderError(.cannotSynchronize)
+        }
+        if current.deleted, !current.isAtHoldingPath {
+            return nil
+        }
+        let registerTask: @Sendable (URLSessionTask) -> Void = { task in
+            if let domain {
+                NSFileProviderManager(for: domain)?.register(
+                    task,
+                    forItemWithIdentifier: self.itemIdentifier,
+                    completionHandler: { _ in }
+                )
+            }
+        }
+        func discardLocalEdit() -> Error? {
+            do {
+                try dbManager.discardPendingUploadWhileModifying(current)
+                deletionCompleted = true
+                signalUploadReconciliation(for: domain)
+                return nil
+            } catch {
+                return error
+            }
+        }
+
+        if current.isPendingConflictCopy || current.status == Status.uploadAwaitingReconciliation.rawValue {
+            guard !trashing else { return CocoaError(.fileWriteUnknown) }
+            if !current.isPendingConflictCopy {
+                guard !current.directory,
+                      !current.isAtHoldingPath,
+                      current.hasSameLocation(as: metadata)
+                else { return CocoaError(.fileWriteUnknown) }
+
+                let source = await NetworkOperationCancellation(log: logger.log).run(progress: Progress()) { [self] cancellation in
+                    await readSourceFile(at: current.remotePath(), cancellation: cancellation, taskHandler: registerTask)
+                }
+                guard !Task.isCancelled, !source.error.isCancelledError else { return CocoaError(.userCancelled) }
+                guard source.error.isNotFoundError else { return CocoaError(.fileWriteUnknown) }
+            }
+
+            return discardLocalEdit()
+        }
+        guard current.hasSameLocation(as: metadata) else { return CocoaError(.fileWriteUnknown) }
+
         let relativePath = account.filesRootRelativePath(for: metadata.remotePath())
         let isExcluded = relativePath.map { ignoredFiles?.isExcluded($0) ?? false } ?? false
 
+        let refusalAtHoldingPath = { [self] () -> Error in
+            logger.info("Not deleting an item whose folder waits to be placed again by a listing.", [.item: ocId, .name: filename])
+            return NSFileProviderError(.cannotSynchronize)
+        }
+
         guard metadata.isLockFileOfLocalOrigin == false else {
+            guard !metadata.isAtHoldingPath else {
+                return refusalAtHoldingPath()
+            }
+
             return await deleteLockFile(domain: domain, dbManager: dbManager)
         }
 
-        if dbManager.isItemExcludedFromSync(ocId: ocId) {
+        let isExcludedFromSync: Bool
+
+        do {
+            isExcludedFromSync = try dbManager.excludedFromSyncMarkerExists(ocId: ocId)
+        } catch {
+            // Without the marker it is unknown whether this deletion must stay local, so it is not forwarded to the server.
+            logger.error("Could not look up whether the item is excluded from sync. Not deleting.", [.item: itemIdentifier, .name: filename, .error: error])
+            return NSFileProviderError(.cannotSynchronize)
+        }
+
+        if isExcludedFromSync {
             logger.info("Item deletion follows an exclusion from sync. Will delete from local database with no remote effect.", [.item: itemIdentifier, .name: filename])
 
             guard handleMetadataDeletion() else {
@@ -66,6 +153,10 @@ public extension Item {
             deletionCompleted = true
             dbManager.deleteItemMetadata(ocId: ocId)
             return nil
+        }
+
+        guard !metadata.isAtHoldingPath else {
+            return refusalAtHoldingPath()
         }
 
         var serverFileNameUrl = metadata.remotePath()
@@ -105,22 +196,38 @@ public extension Item {
             }
         }
 
+        var headers: [String: String]?
+        let isFailedEdit = current.status == Status.uploadError.rawValue
+        let requiresVerification = current.requiresSourceVerificationForMutation
+        if requiresVerification {
+            let source = await verifySourceETag(at: serverFileNameUrl, taskHandler: registerTask)
+            guard !Task.isCancelled, !source.error.isCancelledError else { return CocoaError(.userCancelled) }
+            if isFailedEdit,
+               !trashing,
+               !isTrashbinPurge,
+               !current.directory,
+               source.error.isNotFoundError
+            {
+                return discardLocalEdit()
+            }
+            guard let etag = source.etag else {
+                signalUploadReconciliation(for: domain)
+                return CocoaError(.fileWriteUnknown)
+            }
+            headers = ["If-Match": "\"\(etag)\""]
+        }
         let (_, _, error) = await remoteInterface.delete(
             remotePath: serverFileNameUrl,
             account: account,
-            options: .init(),
-            taskHandler: { task in
-                if let domain {
-                    NSFileProviderManager(for: domain)?.register(
-                        task,
-                        forItemWithIdentifier: self.itemIdentifier,
-                        completionHandler: { _ in }
-                    )
-                }
-            }
+            options: .init(customHeader: headers),
+            taskHandler: registerTask
         )
 
         guard error == .success else {
+            if requiresVerification, error.isNotFoundError || error.isPreconditionFailedError {
+                signalUploadReconciliation(for: domain)
+                return CocoaError(.fileWriteUnknown)
+            }
             // Treat 404s as success unless a trash purge used an unresolved fallback path.
             // That path may be stale when the server renamed a colliding trash entry.
             let canTreatMissingItemAsSuccess = !isTrashbinPurge || usedAuthoritativeTrashbinPath
@@ -155,22 +262,13 @@ public extension Item {
             return [metadata.ocId]
         }
 
-        let directoryRemotePath = metadata.remotePath()
-        let itemAccount = metadata.account
-        return dbManager.itemMetadatas
-            .where {
-                $0.directory == false &&
-                    $0.account == itemAccount &&
-                    // Keep chunks for in-progress or failed uploads that recursive metadata deletion
-                    // deliberately preserves.
-                    $0.status < Status.inUpload.rawValue &&
-                    RealmItemMetadata.hasServerUrl(
-                        $0,
-                        equalTo: directoryRemotePath,
-                        includingDescendants: true
-                    )
-            }
-            .map(\.ocId)
+        // Keep chunks for in-progress or failed uploads that recursive metadata deletion
+        // deliberately preserves.
+        return dbManager.descendantFileOcIds(
+            underRemotePath: metadata.remotePath(),
+            account: metadata.account,
+            statusBelow: .inUpload
+        )
     }
 
     @discardableResult

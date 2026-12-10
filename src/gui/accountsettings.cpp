@@ -91,28 +91,6 @@ class AccountSettings;
 
 Q_LOGGING_CATEGORY(lcAccountSettings, "nextcloud.gui.account.settings", QtInfoMsg)
 
-void showEnableE2eeWithVirtualFilesWarningDialog(std::function<void(void)> onAccept)
-{
-    const auto messageBox = new QMessageBox;
-    messageBox->setAttribute(Qt::WA_DeleteOnClose);
-    messageBox->setText(AccountSettings::tr("End-to-end Encryption with Virtual Files"));
-    messageBox->setInformativeText(AccountSettings::tr("You seem to have the Virtual Files feature enabled on this folder. "
-                                                       "At the moment, it is not possible to implicitly download virtual files that are "
-                                                       "end-to-end encrypted. To get the best experience with virtual files and "
-                                                       "end-to-end encryption, make sure the encrypted folder is marked with "
-                                                       "\"Make always available locally\"."));
-    messageBox->setIcon(QMessageBox::Warning);
-    const auto dontEncryptButton = messageBox->addButton(QMessageBox::StandardButton::Cancel);
-    Q_ASSERT(dontEncryptButton);
-    dontEncryptButton->setText(AccountSettings::tr("Do not encrypt folder"));
-    const auto encryptButton = messageBox->addButton(QMessageBox::StandardButton::Ok);
-    Q_ASSERT(encryptButton);
-    encryptButton->setText(AccountSettings::tr("Encrypt folder"));
-    QObject::connect(messageBox, &QMessageBox::accepted, onAccept);
-
-    messageBox->open();
-}
-
 void showEnableE2eeWarningDialog(std::function<void(void)> onAccept)
 {
     const auto messageBox = new QMessageBox;
@@ -582,11 +560,6 @@ void AccountSettings::slotMarkSubfolderEncrypted(FolderStatusModel::SubFolderInf
         job->start();
     };
 
-    if (folder->virtualFilesEnabled() && folder->vfs().mode() == Vfs::WindowsCfApi) {
-        showEnableE2eeWithVirtualFilesWarningDialog(encryptFolder);
-        return;
-    }
-
     showEnableE2eeWarningDialog(encryptFolder);
 }
 
@@ -1044,7 +1017,7 @@ void AccountSettings::slotFixSandboxBookmark(Folder *folder)
         return;
     }
 
-    const auto expectedPath = FolderDefinition::prepareLocalPath(folder->path());
+    const auto expectedPath = folder->path();
 
     const QPointer<AccountSettings> settings(this);
     const QPointer<Folder> pendingFolder(folder);
@@ -1057,9 +1030,7 @@ void AccountSettings::slotFixSandboxBookmark(Folder *folder)
                 return;
             }
 
-            // Validate that the selected path matches the folder's configured local path
-            const auto selectedPath = FolderDefinition::prepareLocalPath(selection.path);
-            if (selectedPath != expectedPath) {
+            if (!FolderDefinition::localPathsMatch(expectedPath, selection.path)) {
                 QMessageBox::warning(settings,
                                      settings->tr("Wrong Folder"),
                                      settings->tr("Please select the original sync folder: %1").arg(QDir::toNativeSeparators(expectedPath)));
@@ -1283,7 +1254,6 @@ void AccountSettings::displayMnemonic(const QString &mnemonic)
 
     ui.mnemonicTextEdit->setFont(monoFont);
     ui.mnemonicTextEdit->setPlainText(mnemonic);
-    ui.mnemonicTextEdit->setStyleSheet(QStringLiteral("QTextEdit{ color: black; background: lightgrey; border-style: inset;}"));
 
     const auto textHeight = mnemonicVisibleLineCount * ui.mnemonicTextEdit->fontMetrics().lineSpacing();
     const auto documentMargins = 2.0 * ui.mnemonicTextEdit->document()->documentMargin();

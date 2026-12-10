@@ -8,16 +8,14 @@ import NextcloudKit
 import OSLog
 
 class FPUIExtensionServiceSource: NSObject, NSFileProviderServiceSource, NSXPCListenerDelegate, FPUIExtensionService {
-    let keychain: Keychain
     let listener = NSXPCListener.anonymous()
     let logger: FileProviderLogger
     let serviceName = fpUiExtensionServiceName
     let fpExtension: FileProviderExtension
 
     init(fpExtension: FileProviderExtension) {
-        keychain = Keychain(log: fpExtension.log)
         logger = FileProviderLogger(category: "FPUIExtensionServiceSource", log: fpExtension.log)
-        logger.debug("Instantiating FPUIExtensionService service")
+        logger.debug("Instantiating service source.")
         self.fpExtension = fpExtension
         super.init()
     }
@@ -41,10 +39,10 @@ class FPUIExtensionServiceSource: NSObject, NSFileProviderServiceSource, NSXPCLi
     // MARK: - FPUIExtensionService protocol methods
 
     func authenticate() async -> NSError? {
-        logger.info("Authenticating...")
+        logger.info("Authenticating.")
 
-        guard let user = fpExtension.config.user, let userId = fpExtension.config.userId, let serverUrl = fpExtension.config.serverUrl, let password = keychain.getPassword(for: user, on: serverUrl) else {
-            logger.error("Missing account information, cannot authenticate!")
+        guard let user = fpExtension.config.user, let userId = fpExtension.config.userId, let serverUrl = fpExtension.config.serverUrl, let password = fpExtension.keychain.getPassword(for: user) else {
+            logger.error("Cannot authenticate because account information is missing.", [.domain: fpExtension.domain.identifier.rawValue])
             return NSError(.missingAccountInformation)
         }
 
@@ -85,7 +83,7 @@ class FPUIExtensionServiceSource: NSObject, NSFileProviderServiceSource, NSXPCLi
             logger.error("Could not get db manager for \(account)")
             return nil
         }
-        guard let item = dbManager.itemMetadata(identifier) else {
+        guard let item = dbManager.itemMetadataForRemoteAction(identifier) else {
             logger.error("No item \(rawIdentifier) in db, no shares.")
             return nil
         }
@@ -101,7 +99,7 @@ class FPUIExtensionServiceSource: NSObject, NSFileProviderServiceSource, NSXPCLi
         }
 
         guard let dbManager = fpExtension.dbManager,
-              let metadata = dbManager.itemMetadata(identifier),
+              let metadata = dbManager.itemMetadataForRemoteAction(identifier),
               !metadata.fileId.isEmpty
         else {
             logger.error("Could not present unified sharing because the item metadata or numeric file id is unavailable.", [.item: identifier])
@@ -124,11 +122,13 @@ class FPUIExtensionServiceSource: NSObject, NSFileProviderServiceSource, NSXPCLi
             return false
         }
 
+        guard let current = dbManager.itemMetadataForRemoteAction(identifier), !current.fileId.isEmpty else { return false }
+
         let domainIdentifier = fpExtension.domain.identifier.rawValue
         app.presentUnifiedSharing(
-            forItem: metadata.fileId,
+            forItem: current.fileId,
             localPath: localPath as String,
-            remoteItemPath: metadata.path,
+            remoteItemPath: current.path,
             forDomainIdentifier: domainIdentifier
         )
         logger.info("Asked the main app to present unified sharing.", [.item: identifier, .domain: fpExtension.domain.identifier])

@@ -6,7 +6,6 @@ import Foundation
 import NextcloudFileProviderKit
 import NextcloudFileProviderKitMocks
 import NextcloudKit
-import RealmSwift
 import TestInterface
 import XCTest
 
@@ -15,15 +14,231 @@ final class MaterialisedEnumerationObserverTests: NextcloudFileProviderKitTestCa
         user: "testUser", id: "testUserId", serverUrl: "https://mock.nc.com", password: "abcd"
     )
 
-    override func setUp() {
-        super.setUp()
-        Realm.Configuration.defaultConfiguration.inMemoryIdentifier = name
+    private func makeDatabaseManager() throws -> FilesDatabaseManager {
+        try FilesDatabaseManager(
+            account: Self.account,
+            databaseDirectory: makeDatabaseDirectory(),
+            fileProviderDomainIdentifier: NSFileProviderDomainIdentifier("test"),
+            log: FileProviderLogMock()
+        )
     }
 
-    func testFailedMaterializedEnumerationDoesNotEvictUnseenItems() {
+    private func downloadedFile(ocId: String) -> SendableItemMetadata {
+        var metadata = SendableItemMetadata(ocId: ocId, fileName: "\(ocId).txt", account: Self.account)
+        metadata.serverUrl = Self.account.davFilesUrl
+        metadata.downloaded = true
+        metadata.uploaded = true
+        return metadata
+    }
+
+    private func materializedItem(_ metadata: SendableItemMetadata) -> MockFileProviderItem {
+        MockFileProviderItem(identifier: .init(metadata.ocId), filename: metadata.fileName, isUploaded: metadata.uploaded)
+    }
+
+    /// A nonterminal page must not clear download flags for files returned on later pages.
+    func testMaterialisedObserverWaitsForTerminalPageBeforeReconciling() throws {
+        let dbManager = try makeDatabaseManager()
+        let firstFile = downloadedFile(ocId: "first-page")
+        let secondFile = downloadedFile(ocId: "second-page")
+        let evictedFile = downloadedFile(ocId: "evicted")
+        [firstFile, secondFile, evictedFile].forEach { dbManager.addItemMetadata($0) }
+        var completionCount = 0
+        var evictedIds = Set<NSFileProviderItemIdentifier>()
+        let observer = MaterializedEnumerationObserver(account: Self.account, dbManager: dbManager, log: FileProviderLogMock()) { _, evicted in
+            completionCount += 1
+            evictedIds = evicted
+        }
+        observer.didEnumerate([materializedItem(firstFile)])
+        observer.finishEnumerating(upTo: NSFileProviderPage(Data("second-page".utf8)))
+
+        XCTAssertEqual(completionCount, 0)
+        XCTAssertTrue(dbManager.itemMetadata(ocId: secondFile.ocId)?.downloaded == true)
+        XCTAssertTrue(dbManager.itemMetadata(ocId: evictedFile.ocId)?.downloaded == true)
+
+        observer.didEnumerate([materializedItem(secondFile)])
+        observer.finishEnumerating(upTo: nil)
+
+        XCTAssertEqual(completionCount, 1)
+        XCTAssertEqual(evictedIds, [NSFileProviderItemIdentifier(evictedFile.ocId)])
+        XCTAssertTrue(dbManager.itemMetadata(ocId: firstFile.ocId)?.downloaded == true)
+        XCTAssertTrue(dbManager.itemMetadata(ocId: secondFile.ocId)?.downloaded == true)
+        let storedEvictedFile = try XCTUnwrap(dbManager.itemMetadata(ocId: evictedFile.ocId))
+        XCTAssertFalse(storedEvictedFile.downloaded)
+        XCTAssertFalse(storedEvictedFile.deleted)
+        XCTAssertTrue(storedEvictedFile.uploaded)
+    }
+
+    /// Requests every materialized-item page, including an empty middle page, before clearing download flags for absent files.
+    func testMaterialisedObserverRequestsEveryContinuationPage() throws {
+        let dbManager = try makeDatabaseManager()
+        let firstFile = downloadedFile(ocId: "first-page")
+        let secondFile = downloadedFile(ocId: "second-page")
+        let evictedFile = downloadedFile(ocId: "evicted")
+        [firstFile, secondFile, evictedFile].forEach { dbManager.addItemMetadata($0) }
+        let enumerator = MockEnumerator(account: Self.account, dbManager: dbManager, remoteInterface: MockRemoteInterface(account: Self.account))
+        let initialPage = NSFileProviderPage(Data())
+        let emptyPage = NSFileProviderPage(Data("empty-page".utf8))
+        let finalPage = NSFileProviderPage(Data("final-page".utf8))
+        var completionCount = 0
+        var evictedIds = Set<NSFileProviderItemIdentifier>()
+        let observer = MaterializedEnumerationObserver(account: Self.account, dbManager: dbManager, log: FileProviderLogMock()) { _, evicted in
+            completionCount += 1
+            evictedIds = evicted
+        }
+        enumerator.enumerateItemsHandler = { pageObserver, page in
+            XCTAssertEqual(completionCount, 0)
+            XCTAssertTrue(dbManager.itemMetadata(ocId: secondFile.ocId)?.downloaded == true)
+            XCTAssertTrue(dbManager.itemMetadata(ocId: evictedFile.ocId)?.downloaded == true)
+            switch page {
+                case initialPage:
+                    pageObserver.didEnumerate([self.materializedItem(firstFile)])
+                    pageObserver.finishEnumerating(upTo: emptyPage)
+                case emptyPage:
+                    pageObserver.didEnumerate([])
+                    pageObserver.finishEnumerating(upTo: finalPage)
+                case finalPage:
+                    pageObserver.didEnumerate([self.materializedItem(secondFile)])
+                    pageObserver.finishEnumerating(upTo: nil)
+                default:
+                    XCTFail("Unexpected materialized enumeration page")
+                    pageObserver.finishEnumeratingWithError(NSFileProviderError(.cannotSynchronize))
+            }
+        }
+
+        observer.enumerateItems(using: enumerator)
+
+        XCTAssertEqual(enumerator.enumeratedPages, [initialPage, emptyPage, finalPage])
+        XCTAssertEqual(enumerator.invalidationCount, 1)
+        XCTAssertEqual(completionCount, 1)
+        XCTAssertEqual(evictedIds, [NSFileProviderItemIdentifier(evictedFile.ocId)])
+        XCTAssertTrue(dbManager.itemMetadata(ocId: firstFile.ocId)?.downloaded == true)
+        XCTAssertTrue(dbManager.itemMetadata(ocId: secondFile.ocId)?.downloaded == true)
+        XCTAssertTrue(dbManager.itemMetadata(ocId: evictedFile.ocId)?.downloaded == false)
+    }
+
+    /// Retains the materialized-item enumerator across delayed page callbacks and releases it after the final page.
+    func testMaterialisedObserverRetainsEnumeratorUntilLastPageFinishes() throws {
+        let dbManager = try makeDatabaseManager()
+        let file = downloadedFile(ocId: "downloaded")
+        dbManager.addItemMetadata(file)
+        var enumerator: MockEnumerator? = MockEnumerator(account: Self.account, dbManager: dbManager, remoteInterface: MockRemoteInterface(account: Self.account))
+        weak var retainedEnumerator = enumerator
+        var pageObserver: (any NSFileProviderEnumerationObserver)?
+        var requestedPages: [NSFileProviderPage] = []
+        enumerator?.enumerateItemsHandler = { observer, page in
+            pageObserver = observer
+            requestedPages.append(page)
+        }
+        var completionCount = 0
+        let observer = MaterializedEnumerationObserver(account: Self.account, dbManager: dbManager, log: FileProviderLogMock()) { materialized, evicted in
+            completionCount += 1
+            XCTAssertTrue(materialized.isEmpty)
+            XCTAssertTrue(evicted.isEmpty)
+        }
+        try observer.enumerateItems(using: XCTUnwrap(enumerator))
+        enumerator = nil
+
+        XCTAssertNotNil(retainedEnumerator)
+        XCTAssertEqual(completionCount, 0)
+        pageObserver?.didEnumerate([materializedItem(file)])
+        let finalPage = NSFileProviderPage(Data("final-page".utf8))
+        pageObserver?.finishEnumerating(upTo: finalPage)
+        XCTAssertEqual(requestedPages, [NSFileProviderPage(Data()), finalPage])
+        XCTAssertNotNil(retainedEnumerator)
+        XCTAssertEqual(completionCount, 0)
+
+        pageObserver?.finishEnumerating(upTo: nil)
+
+        XCTAssertNil(retainedEnumerator)
+        XCTAssertEqual(completionCount, 1)
+        XCTAssertTrue(dbManager.itemMetadata(ocId: file.ocId)?.downloaded == true)
+    }
+
+    /// A failed continuation page preserves download flags and completes materialized-item enumeration without reporting changes.
+    func testMaterialisedObserverPreservesStateWhenContinuationPageFails() throws {
+        let dbManager = try makeDatabaseManager()
+        let downloaded = downloadedFile(ocId: "downloaded")
+        var dataless = downloadedFile(ocId: "dataless")
+        dataless.downloaded = false
+        [downloaded, dataless].forEach { dbManager.addItemMetadata($0) }
+        let enumerator = MockEnumerator(account: Self.account, dbManager: dbManager, remoteInterface: MockRemoteInterface(account: Self.account))
+        let initialPage = NSFileProviderPage(Data())
+        let failingPage = NSFileProviderPage(Data("failing-page".utf8))
+        var completionCount = 0
+        let observer = MaterializedEnumerationObserver(account: Self.account, dbManager: dbManager, log: FileProviderLogMock()) { materialized, evicted in
+            completionCount += 1
+            XCTAssertTrue(materialized.isEmpty)
+            XCTAssertTrue(evicted.isEmpty)
+        }
+        enumerator.enumerateItemsHandler = { pageObserver, page in
+            if page == initialPage {
+                pageObserver.didEnumerate([self.materializedItem(dataless)])
+                pageObserver.finishEnumerating(upTo: failingPage)
+            } else {
+                XCTAssertEqual(page, failingPage)
+                XCTAssertEqual(completionCount, 0)
+                pageObserver.finishEnumeratingWithError(NSFileProviderError(.serverUnreachable))
+            }
+        }
+
+        observer.enumerateItems(using: enumerator)
+
+        XCTAssertEqual(enumerator.enumeratedPages, [initialPage, failingPage])
+        XCTAssertEqual(enumerator.invalidationCount, 1)
+        XCTAssertEqual(completionCount, 1)
+        XCTAssertTrue(dbManager.itemMetadata(ocId: downloaded.ocId)?.downloaded == true)
+        XCTAssertTrue(dbManager.itemMetadata(ocId: dataless.ocId)?.downloaded == false)
+    }
+
+    /// Late callbacks must not request another page, change download flags or complete enumeration a second time.
+    func testMaterialisedObserverIgnoresCallbacksAfterCompletion() throws {
+        for fails in [false, true] {
+            let dbManager = try makeDatabaseManager()
+            let downloaded = downloadedFile(ocId: "downloaded")
+            var dataless = downloadedFile(ocId: "dataless")
+            dataless.downloaded = false
+            [downloaded, dataless].forEach { dbManager.addItemMetadata($0) }
+            let enumerator = MockEnumerator(
+                account: Self.account,
+                dbManager: dbManager,
+                remoteInterface: MockRemoteInterface(account: Self.account)
+            )
+            let latePage = NSFileProviderPage(Data("late-page".utf8))
+            var completionCount = 0
+            let observer = MaterializedEnumerationObserver(account: Self.account, dbManager: dbManager, log: FileProviderLogMock()) { _, _ in
+                completionCount += 1
+            }
+            enumerator.enumerateItemsHandler = { _, _ in }
+            enumerator.invalidateHandler = { [weak observer] in
+                observer?.finishEnumerating(upTo: latePage)
+            }
+
+            observer.enumerateItems(using: enumerator)
+            observer.enumerateItems(using: enumerator)
+            if fails {
+                observer.finishEnumeratingWithError(NSFileProviderError(.serverUnreachable))
+            } else {
+                observer.finishEnumerating(upTo: nil)
+            }
+
+            observer.enumerateItems(using: enumerator)
+            observer.didEnumerate([materializedItem(downloaded), materializedItem(dataless)])
+            observer.finishEnumerating(upTo: latePage)
+            observer.finishEnumerating(upTo: nil)
+            observer.finishEnumeratingWithError(NSFileProviderError(.serverUnreachable))
+
+            XCTAssertEqual(enumerator.enumeratedPages, [NSFileProviderPage(Data())])
+            XCTAssertEqual(enumerator.invalidationCount, 1)
+            XCTAssertEqual(completionCount, 1)
+            XCTAssertEqual(dbManager.itemMetadata(ocId: downloaded.ocId)?.downloaded, fails)
+            XCTAssertTrue(dbManager.itemMetadata(ocId: dataless.ocId)?.downloaded == false)
+        }
+    }
+
+    func testFailedMaterializedEnumerationDoesNotEvictUnseenItems() throws {
         var existing = SendableItemMetadata(ocId: "existing", fileName: "existing.txt", account: Self.account)
         existing.downloaded = true
-        let dbManager = FilesDatabaseManager(account: Self.account, databaseDirectory: makeDatabaseDirectory(), fileProviderDomainIdentifier: NSFileProviderDomainIdentifier("test"), log: FileProviderLogMock())
+        let dbManager = try FilesDatabaseManager(account: Self.account, databaseDirectory: makeDatabaseDirectory(), fileProviderDomainIdentifier: NSFileProviderDomainIdentifier("test"), log: FileProviderLogMock())
         dbManager.addItemMetadata(existing)
 
         let completion = expectation(description: "Failure completes without state changes")
@@ -41,13 +256,13 @@ final class MaterialisedEnumerationObserverTests: NextcloudFileProviderKitTestCa
         XCTAssertEqual(completionCount, 1)
     }
 
-    func testPartialMaterializedEnumerationFailurePreservesMetadata() {
+    func testPartialMaterializedEnumerationFailurePreservesMetadata() throws {
         var unseen = SendableItemMetadata(ocId: "unseen", fileName: "unseen.txt", account: Self.account)
         unseen.downloaded = true
         var seen = SendableItemMetadata(ocId: "seen", fileName: "seen.txt", account: Self.account)
         seen.downloaded = true
         let newlyMaterialized = SendableItemMetadata(ocId: "new", fileName: "new.txt", account: Self.account)
-        let dbManager = FilesDatabaseManager(account: Self.account, databaseDirectory: makeDatabaseDirectory(), fileProviderDomainIdentifier: NSFileProviderDomainIdentifier("test"), log: FileProviderLogMock())
+        let dbManager = try FilesDatabaseManager(account: Self.account, databaseDirectory: makeDatabaseDirectory(), fileProviderDomainIdentifier: NSFileProviderDomainIdentifier("test"), log: FileProviderLogMock())
         for metadata in [unseen, seen, newlyMaterialized] {
             dbManager.addItemMetadata(metadata)
         }
@@ -75,8 +290,8 @@ final class MaterialisedEnumerationObserverTests: NextcloudFileProviderKitTestCa
         XCTAssertEqual(dbManager.itemMetadata(ocId: "new")?.downloaded, false)
     }
 
-    func testMaterialisedObserverWithNoPreexistingState() async {
-        let dbManager = FilesDatabaseManager(account: Self.account, databaseDirectory: makeDatabaseDirectory(), fileProviderDomainIdentifier: NSFileProviderDomainIdentifier("test"), log: FileProviderLogMock())
+    func testMaterialisedObserverWithNoPreexistingState() async throws {
+        let dbManager = try FilesDatabaseManager(account: Self.account, databaseDirectory: makeDatabaseDirectory(), fileProviderDomainIdentifier: NSFileProviderDomainIdentifier("test"), log: FileProviderLogMock())
         // The database is intentionally left empty.
 
         let remoteInterface = MockRemoteInterface(account: Self.account)
@@ -131,7 +346,7 @@ final class MaterialisedEnumerationObserverTests: NextcloudFileProviderKitTestCa
         await fulfillment(of: [expect], timeout: 1)
     }
 
-    func testMaterialisedObserverWithMixedState() async {
+    func testMaterialisedObserverWithMixedState() async throws {
         // Setup a DB with a mix of materialized and non-materialised items.
         var itemA = SendableItemMetadata(ocId: "itemA", fileName: "itemA", account: Self.account)
         itemA.downloaded = true // Was materialised
@@ -146,7 +361,7 @@ final class MaterialisedEnumerationObserverTests: NextcloudFileProviderKitTestCa
         dirD.directory = true
         dirD.visitedDirectory = true // Was materialised
 
-        let dbManager = FilesDatabaseManager(account: Self.account, databaseDirectory: makeDatabaseDirectory(), fileProviderDomainIdentifier: NSFileProviderDomainIdentifier("test"), log: FileProviderLogMock())
+        let dbManager = try FilesDatabaseManager(account: Self.account, databaseDirectory: makeDatabaseDirectory(), fileProviderDomainIdentifier: NSFileProviderDomainIdentifier("test"), log: FileProviderLogMock())
         dbManager.addItemMetadata(itemA)
         dbManager.addItemMetadata(itemB)
         dbManager.addItemMetadata(itemC)
@@ -213,7 +428,7 @@ final class MaterialisedEnumerationObserverTests: NextcloudFileProviderKitTestCa
     /// report actual state transitions — otherwise it re-marks the same directories as dataless
     /// on every pass and reconciliation never reaches a quiescent state.
     ///
-    func testMaterialisedObserverConvergesForDatalessVisitedDirectories() async {
+    func testMaterialisedObserverConvergesForDatalessVisitedDirectories() async throws {
         // A directory which was browsed before but holds no materialized content any more.
         var visitedDir = SendableItemMetadata(ocId: "visitedDir", fileName: "visitedDir", account: Self.account)
         visitedDir.directory = true
@@ -230,7 +445,7 @@ final class MaterialisedEnumerationObserverTests: NextcloudFileProviderKitTestCa
         var file = SendableItemMetadata(ocId: "file", fileName: "file.txt", account: Self.account)
         file.downloaded = true
 
-        let dbManager = FilesDatabaseManager(account: Self.account, databaseDirectory: makeDatabaseDirectory(), fileProviderDomainIdentifier: NSFileProviderDomainIdentifier("test"), log: FileProviderLogMock())
+        let dbManager = try FilesDatabaseManager(account: Self.account, databaseDirectory: makeDatabaseDirectory(), fileProviderDomainIdentifier: NSFileProviderDomainIdentifier("test"), log: FileProviderLogMock())
         dbManager.addItemMetadata(visitedDir)
         dbManager.addItemMetadata(staleDir)
         dbManager.addItemMetadata(file)

@@ -48,7 +48,6 @@ If you find any bugs or have any suggestion for improvement, please
 
 ### System requirements
 - Windows 10, Windows 11, macOS 13 Ventura (or newer) or Linux
-- [🔽 Inkscape (to generate icons)](https://inkscape.org/release/)
 - Developer tools: cmake, clang/gcc/g++:
 - Qt6 since 3.14, Qt5 for earlier versions
 - OpenSSL
@@ -97,7 +96,7 @@ docker run \
     nextcloud
 ```
 
-This simple test server already suffices in the most cases. For more advanced server test deployments we also recommend [Nextcloud development environment on Docker Compose](https://juliusknorr.github.io/nextcloud-docker-dev/).
+This simple test server already suffices in the most cases. For more advanced server test deployments we also recommend [Nextcloud development environment on Docker Compose](https://nextcloud.github.io/nextcloud-docker-dev/).
 
 ## Get in touch 💬
 * [📋 Forum](https://help.nextcloud.com)

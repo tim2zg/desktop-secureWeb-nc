@@ -8,9 +8,11 @@
  * any purpose.
  */
 
-#include <qglobal.h>
+#include <QDesktopServices>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QtTest>
+#include <qglobal.h>
 
 #include "QtTest/qtestcase.h"
 #include "common/utility.h"
@@ -47,6 +49,12 @@ class TestFolderMan: public QObject
     Q_OBJECT
 
     QPointer<FolderMan> _fm;
+    QList<QUrl> _openedInternalLinks;
+
+    Q_INVOKABLE void captureInternalLink(const QUrl &url)
+    {
+        _openedInternalLinks.append(url);
+    }
 
 Q_SIGNALS:
     void incomingShareDeleted();
@@ -71,6 +79,63 @@ private Q_SLOTS:
     void cleanup()
     {
         ConfigFile::setDeviceSourcesFactory({});
+    }
+
+    void internalLinkSocketAction()
+    {
+        QTemporaryDir configDir;
+        QVERIFY(configDir.isValid());
+        ConfigFile::setConfDir(configDir.path());
+        FolderMan::resetInstance();
+        _fm = FolderMan::instance();
+        FakeFolder fakeFolder{FileInfo{}};
+        const auto cleanupFolders = qScopeGuard([this] {
+            _fm->unloadAndDeleteAllFolders();
+        });
+        const auto account = fakeFolder.account();
+        account->setUrl(QUrl{u"https://example.com/nextcloud"_s});
+        const auto folder = _fm->addFolder(&fakeFolder.accountState(), folderDefinition(fakeFolder.localPath()));
+        QVERIFY(folder);
+        folder->setSyncPaused(true);
+
+        SyncJournalFileRecord record;
+        record._path = "file.txt"_ba;
+        record._fileId = "42oc123xyz987e"_ba;
+        record._inode = 1;
+        record._modtime = QDateTime::currentSecsSinceEpoch();
+        record._type = ItemTypeFile;
+        record._etag = "etag"_ba;
+        QVERIFY(folder->journalDb()->setFileRecord(record));
+
+        _openedInternalLinks.clear();
+        QDesktopServices::setUrlHandler(u"https"_s, this, "captureInternalLink");
+        const auto cleanupHandler = qScopeGuard([] {
+            QDesktopServices::unsetUrlHandler(u"https"_s);
+        });
+        const auto openLink = [this](const QString &path) {
+            auto *listener = static_cast<OCC::SocketListener *>(nullptr);
+            return QMetaObject::invokeMethod(_fm->socketApi(),
+                                             "command_OPEN_PRIVATE_LINK",
+                                             Qt::DirectConnection,
+                                             QGenericArgument("QString", &path),
+                                             QGenericArgument("OCC::SocketListener*", &listener));
+        };
+        const auto localFile = fakeFolder.localPath() + u"file.txt"_s;
+        account->setCapabilities({});
+        QVERIFY(openLink(localFile));
+        QCOMPARE(_openedInternalLinks, QList<QUrl>{QUrl{u"https://example.com/nextcloud/index.php/f/42"_s}});
+
+        account->setCapabilities({{u"globalscale"_s, QVariantMap{{u"token"_s, u"abc123"_s}}}});
+        QVERIFY(openLink(localFile));
+        QCOMPARE(_openedInternalLinks.size(), 2);
+        QCOMPARE(_openedInternalLinks.last(), QUrl{u"https://example.com/nextcloud/index.php/gf/abc123/42"_s});
+
+        QVERIFY(openLink(configDir.path() + u"/outside.txt"_s));
+        QVERIFY(openLink(fakeFolder.localPath() + u"missing.txt"_s));
+        record._fileId.clear();
+        QVERIFY(folder->journalDb()->setFileRecord(record));
+        QVERIFY(openLink(localFile));
+        QCOMPARE(_openedInternalLinks.size(), 2);
     }
 
     void testDeleteEncryptedFiles()
@@ -500,7 +565,12 @@ private Q_SLOTS:
         auto user1 = createAccount("user1");
         auto user2 = createAccount("user2");
 
-        const auto addFolderForTesting = [this, &dirPath](AccountState * const account, const QString &alias, const QString &localPath, const QString &targetPath, const int rootFileId, const QList<qint64> &fileIds) -> void {
+        const auto addFolderForTesting = [this, &dirPath](AccountState *account,
+                                                          const QString &alias,
+                                                          const QString &localPath,
+                                                          const QString &targetPath,
+                                                          const QByteArray &instanceId,
+                                                          const QList<qint64> &fileIds) {
             FolderDefinition definition;
             definition.alias = alias;
             definition.localPath = dirPath + localPath;
@@ -509,12 +579,10 @@ private Q_SLOTS:
             auto folder = _fm->addFolder(account, definition);
             QVERIFY(folder);
 
-            Q_EMIT folder->syncEngine().rootFileIdReceived(rootFileId);
-
             auto journal = folder->journalDb();
             for (const auto &fileId : fileIds) {
                 SyncJournalFileRecord record;
-                record._fileId = u"%1oc123xyz987e"_s.arg(fileId, 8, 10, '0'_L1).toLocal8Bit();
+                record._fileId = u"%1"_s.arg(fileId, 8, 10, '0'_L1).toLatin1() + instanceId;
                 record._modtime = QDateTime::currentSecsSinceEpoch();
                 record._path = u"item%1"_s.arg(fileId).toLocal8Bit();
                 record._type = ItemTypeFile;
@@ -550,26 +618,49 @@ private Q_SLOTS:
             QCOMPARE(folderAliasesToBeSynced, expectedFolderAliasesToSync);
         };
 
-        addFolderForTesting(user1, "0", "/user1_root",      "/",          10, {11, 12, 13, 50});
-        addFolderForTesting(user1, "1", "/user1_subfolder", "/subfolder", 15, {16, 17, 18, 50});
-        addFolderForTesting(user2, "2", "/user2_root",      "/",          20, {21, 22, 23, 50});
+        const auto digitLeadingInstanceId = "123xyz987e"_ba;
+        const auto numericInstanceId = "123"_ba;
+        addFolderForTesting(user1, u"0"_s, u"/user1_root"_s, u"/"_s, digitLeadingInstanceId, {11, 12, 13, 50, 603493314});
+        addFolderForTesting(user1, u"1"_s, u"/user1_subfolder"_s, u"/subfolder"_s, digitLeadingInstanceId, {16, 17, 18, 50});
+        addFolderForTesting(user2, u"2"_s, u"/user2_root"_s, u"/"_s, numericInstanceId, {21, 22, 23, 50});
 
-        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {10},                  {"0"});
-        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {11},                  {"0"});
-        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {13, 11},              {"0"});
-        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {15},                  {"1"});
-        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {16},                  {"1"});
-        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {18, 16},              {"1"});
-        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {15, 11},              {"0", "1"});
-        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {11, 16, 21},          {"0", "1"});
-        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {50},                  {"0", "1"});
+        const auto root1 = _fm->folder(u"0"_s);
+        const auto subfolder1 = _fm->folder(u"1"_s);
+        const auto root2 = _fm->folder(u"2"_s);
+        QVERIFY(root1);
+        QVERIFY(subfolder1);
+        QVERIFY(root2);
+
+        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {404}, {});
+        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {}, {});
+
+        Q_EMIT root1->syncEngine().rootFileIdReceived(10, {});
+        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {404}, {});
+        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {11}, {});
+        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {10}, {u"0"_s});
+
+        Q_EMIT root1->syncEngine().rootFileIdReceived(10, digitLeadingInstanceId);
+        Q_EMIT subfolder1->syncEngine().rootFileIdReceived(15, digitLeadingInstanceId);
+        Q_EMIT root2->syncEngine().rootFileIdReceived(20, numericInstanceId);
+
+        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {10}, {u"0"_s});
+        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {11}, {u"0"_s});
+        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {13, 11}, {u"0"_s});
+        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {603493314}, {u"0"_s});
+        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {11123}, {});
+        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {15}, {u"1"_s});
+        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {16}, {u"1"_s});
+        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {18, 16}, {u"1"_s});
+        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {15, 11}, {u"0"_s, u"1"_s});
+        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {11, 16, 21}, {u"0"_s, u"1"_s});
+        verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {50}, {u"0"_s, u"1"_s});
         verifyFolderSyncChangesOnReceivedFileIdNotification(user1, {20, 21, 22, 23, 404}, {});
 
-        verifyFolderSyncChangesOnReceivedFileIdNotification(user2, {20},                  {"2"});
-        verifyFolderSyncChangesOnReceivedFileIdNotification(user2, {21},                  {"2"});
-        verifyFolderSyncChangesOnReceivedFileIdNotification(user2, {23, 21},              {"2"});
-        verifyFolderSyncChangesOnReceivedFileIdNotification(user2, {11, 16, 21},          {"2"});
-        verifyFolderSyncChangesOnReceivedFileIdNotification(user2, {50},                  {"2"});
+        verifyFolderSyncChangesOnReceivedFileIdNotification(user2, {20}, {u"2"_s});
+        verifyFolderSyncChangesOnReceivedFileIdNotification(user2, {21}, {u"2"_s});
+        verifyFolderSyncChangesOnReceivedFileIdNotification(user2, {23, 21}, {u"2"_s});
+        verifyFolderSyncChangesOnReceivedFileIdNotification(user2, {11, 16, 21}, {u"2"_s});
+        verifyFolderSyncChangesOnReceivedFileIdNotification(user2, {50}, {u"2"_s});
         verifyFolderSyncChangesOnReceivedFileIdNotification(user2, {10, 11, 17, 18, 404}, {});
     }
 
@@ -604,6 +695,60 @@ private Q_SLOTS:
         FolderMan::instance()->unloadAndDeleteAllFolders();
 
         QCOMPARE(FolderMan::instance()->map().count(), 0);
+    }
+
+    void testSetSyncPausedForAllFolders()
+    {
+        FolderMan::resetInstance();
+        _fm = FolderMan::instance();
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        ConfigFile::setConfDir(dir.path());
+        for (const auto &name : {u"folder1"_s, u"folder2"_s, u"unmanaged"_s}) {
+            QVERIFY(QDir(dir.path()).mkpath(name));
+        }
+
+        const auto account = Account::create();
+        account->setCredentials(new FakeCredentials{new FakeQNAM({})});
+        account->setUrl(QUrl(u"http://example.de"_s));
+        const auto accountState = AccountManager::instance()->addAccount(account);
+        const auto cleanupAccount = qScopeGuard([this, accountState] {
+            _fm->unloadAndDeleteAllFolders();
+            AccountManager::instance()->removeAccountState(accountState);
+        });
+
+        // An account state that is not registered with the AccountManager.
+        const auto unmanagedAccount = Account::create();
+        unmanagedAccount->setCredentials(new FakeCredentials{new FakeQNAM({})});
+        unmanagedAccount->setUrl(QUrl(u"http://example.com"_s));
+        const auto unmanagedAccountState = new FakeAccountState(unmanagedAccount);
+
+        const auto folder1 = _fm->addFolder(accountState, folderDefinition(dir.path() + u"/folder1"_s));
+        const auto folder2 = _fm->addFolder(accountState, folderDefinition(dir.path() + u"/folder2"_s));
+        const auto unmanagedFolder = _fm->addFolder(unmanagedAccountState, folderDefinition(dir.path() + u"/unmanaged"_s));
+        QVERIFY(folder1);
+        QVERIFY(folder2);
+        QVERIFY(unmanagedFolder);
+        folder2->setSyncPaused(true);
+
+        _fm->setSyncPausedForAllFolders(true);
+        QVERIFY(folder1->syncPaused());
+        QVERIFY(folder2->syncPaused());
+        QCOMPARE(folder1->syncResult().status(), SyncResult::Paused);
+        QVERIFY(!unmanagedFolder->syncPaused());
+
+        // Pausing again keeps the folders paused.
+        _fm->setSyncPausedForAllFolders(true);
+        QVERIFY(folder1->syncPaused());
+        QVERIFY(folder2->syncPaused());
+
+        unmanagedFolder->setSyncPaused(true);
+        _fm->setSyncPausedForAllFolders(false);
+        QVERIFY(!folder1->syncPaused());
+        QVERIFY(!folder2->syncPaused());
+        QCOMPARE(folder1->syncResult().status(), SyncResult::NotYetStarted);
+        QVERIFY(unmanagedFolder->syncPaused());
     }
 
     void testMacFileProviderModeEnabledConfig()

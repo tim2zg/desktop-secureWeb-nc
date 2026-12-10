@@ -10,6 +10,7 @@ import Testing
 /// Coverage for `awaitAccount`, which waits for account setup instead of failing the requests the
 /// framework makes before the main app has handed the account over.
 ///
+@Suite(.timeLimit(.minutes(1)))
 struct AwaitAccountTests {
     private static let account = Account(
         user: "testUser", id: "testUserId", serverUrl: "https://mock.nc.com", password: "abcd"
@@ -21,6 +22,64 @@ struct AwaitAccountTests {
             displayName: "Test"
         )
         return FileProviderExtension(domain: domain)
+    }
+
+    @Test func progressCancellationReleasesTheAccountWaiter() async throws {
+        let ext = makeExtension()
+        let progress = Progress()
+        let (waiting, continuation) = AsyncStream<Void>.makeStream()
+        let task = Task<Bool, Never> {
+            await NetworkOperationCancellation(log: ext.log).run(progress: progress) { _ in
+                do {
+                    _ = try await ext.awaitAccount(timeoutNanoseconds: UInt64.max) {
+                        continuation.yield(())
+                    }
+                    return false
+                } catch {
+                    return error is CancellationError
+                }
+            }
+        }
+        defer {
+            task.cancel()
+            ext.signalAccountReady()
+            ext.invalidate()
+            continuation.finish()
+        }
+        try #require(try await nextTestValue(from: waiting, timeout: progressCancellationTimeout) != nil)
+        progress.cancel()
+        #expect(try await testTaskValue(of: task, timeout: progressCancellationTimeout))
+        #expect(progress.cancellationHandler == nil)
+        #expect(ext.accountReadyLock.withLock { ext.accountReadyWaiters.isEmpty })
+    }
+
+    @Test func cancelledContentFetchFinishesBeforeAccountSetup() async throws {
+        let ext = makeExtension()
+        defer {
+            // Release a stranded waiter if the cancellation bridge regresses.
+            ext.signalAccountReady()
+            ext.invalidate()
+        }
+        let (completion, completionContinuation) = AsyncStream<Error?>.makeStream()
+        defer { completionContinuation.finish() }
+
+        try await confirmation("Content fetch completes once", expectedCount: 1) { completed in
+            let progress = ext.fetchContents(for: .rootContainer, version: nil, request: NSFileProviderRequest()) { url, item, error in
+                #expect(url == nil)
+                #expect(item == nil)
+                completed()
+                completionContinuation.yield(error)
+                completionContinuation.finish()
+            }
+            progress.cancel()
+
+            let error = try #require(try await nextTestValue(from: completion, timeout: progressCancellationTimeout))
+            #expect((error as? CocoaError)?.code == .userCancelled)
+            #expect(ext.ncAccount == nil)
+            #expect(progress.cancellationHandler == nil)
+            #expect(ext.accountReadyLock.withLock { ext.accountReadyWaiters.isEmpty })
+            #expect(ext.actionsLock.withLock { ext.syncActions.isEmpty && ext.errorActions.isEmpty })
+        }
     }
 
     ///

@@ -3,6 +3,7 @@
 
 @preconcurrency import FileProvider
 import NextcloudKit
+import os
 
 ///
 /// The `NSFileProviderEnumerator` implementation that enumerates file-provider items and derives
@@ -36,7 +37,7 @@ public final class Enumerator: NSObject, NSFileProviderEnumerator, Sendable {
     /// Internal (not private) so the concern-specific extensions in sibling files can read it.
     let enumeratedItemMetadata: SendableItemMetadata?
 
-    private var enumeratingSystemIdentifier: Bool {
+    var enumeratingSystemIdentifier: Bool {
         Self.isSystemIdentifier(enumeratedItemIdentifier)
     }
 
@@ -44,16 +45,26 @@ public final class Enumerator: NSObject, NSFileProviderEnumerator, Sendable {
     let dbManager: FilesDatabaseManager
 
     // Internal (not private) so the change-enumeration extensions in sibling files can read these.
-    let currentAnchor = Enumerator.syncAnchor(at: Date())
+    let currentAnchor: NSFileProviderSyncAnchor
     let pageItemCount: Int
     let logger: FileProviderLogger
     let account: Account
     let remoteInterface: RemoteInterface
     let serverUrl: String
 
-    /// Stores pending changes between File Provider requests. The changes are stored in Realm so a new
+    /// Stores pending changes between File Provider requests. The changes are stored in the database so a new
     /// enumerator can resume the next batch.
     let changeBuffer: ChangeDeliveryBuffer
+
+    /// Set by ``invalidate()``. A page handed over after that may never be ingested, so it is not marked as reported.
+    let invalidation = InvalidationFlag()
+    let itemEnumerationGeneration = OSAllocatedUnfairLock<UUID?>(initialState: nil)
+
+    /// See ``WorkingSetScanLimits``.
+    let scanLimits: WorkingSetScanLimits
+
+    /// Signals the working set when a pass stopped at its budget; `nil` without a domain, as in tests which do not pass one.
+    let changeNotificationInterface: ChangeNotificationInterface?
 
     /// Default number of items reported per page/batch when the system does not suggest one. Mirrors the
     /// per-page item budget used for paginated item enumeration (``pageItemCount``).
@@ -77,13 +88,18 @@ public final class Enumerator: NSObject, NSFileProviderEnumerator, Sendable {
         dbManager: FilesDatabaseManager,
         domain: NSFileProviderDomain? = nil,
         pageSize: Int = 1000,
+        scanLimits: WorkingSetScanLimits = .default,
+        changeNotificationInterface: ChangeNotificationInterface? = nil,
         log: any FileProviderLogging
     ) throws {
         self.enumeratedItemIdentifier = enumeratedItemIdentifier
         self.remoteInterface = remoteInterface
         self.account = account
         self.dbManager = dbManager
+        currentAnchor = Self.syncAnchor(at: Date(), storeIdentity: dbManager.storeIdentity)
         self.domain = domain
+        self.scanLimits = scanLimits
+        self.changeNotificationInterface = changeNotificationInterface ?? domain.map { FileProviderChangeNotificationInterface(domain: $0, log: log) }
         pageItemCount = pageSize
         logger = FileProviderLogger(category: "Enumerator", log: log)
         changeBuffer = ChangeDeliveryBuffer(
@@ -114,6 +130,7 @@ public final class Enumerator: NSObject, NSFileProviderEnumerator, Sendable {
     }
 
     public func invalidate() {
+        invalidation.set()
         logger.debug("Enumerator is being invalidated.", [.item: enumeratedItemIdentifier, .name: enumeratedItemMetadata?.fileName])
     }
 
@@ -153,7 +170,15 @@ public final class Enumerator: NSObject, NSFileProviderEnumerator, Sendable {
         // list. Check for that saved list before parsing the anchor as a normal sync anchor. If the list is
         // found, deliver its next batch; otherwise continue with normal validation, which rejects an
         // unknown or stale anchor.
-        if changeBuffer.isContinuation(forKey: anchorKey) {
+        let isContinuation = readDeliveryState(reportingTo: observer) {
+            try changeBuffer.isContinuation(forKey: anchorKey)
+        }
+
+        guard let isContinuation else {
+            return
+        }
+
+        if isContinuation {
             if enumeratedItemIdentifier == .workingSet {
                 enumerateWorkingSetChanges(for: observer, since: Date(), anchor: anchor)
             } else if enumeratedItemIdentifier == .trashContainer {

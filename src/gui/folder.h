@@ -94,6 +94,9 @@ public:
     /// Ensure / as separator and trailing /.
     static QString prepareLocalPath(const QString &path);
 
+    /** @brief Compare prepared local paths, treating canonically equivalent Unicode spellings as equal on macOS. */
+    [[nodiscard]] static bool localPathsMatch(const QString &expectedPath, const QString &selectedPath);
+
     /// Remove ending /, then ensure starting '/': so "/foo/bar" and "/".
     static QString prepareTargetPath(const QString &path);
 
@@ -371,8 +374,8 @@ public:
     void blacklistPath(const QString &path);
     void migrateBlackListPath(const QString &legacyPath);
 
-    /// whether the current folder contains any of the passed fileIds
-    [[nodiscard]] bool hasFileIds(const QList<qint64>& fileIds) const;
+    /// Returns whether a nonempty file ID notification should schedule this folder.
+    [[nodiscard]] bool hasFileIds(const QList<qint64> &fileIds) const;
 
 Q_SIGNALS:
     void syncStateChange();
@@ -487,7 +490,7 @@ private Q_SLOTS:
     void etagRetrieved(const QByteArray &, const QDateTime &tp);
     void etagRetrievedFromSyncEngine(const QByteArray &, const QDateTime &time);
 
-    void rootFileIdReceivedFromSyncEngine(qint64 fileId);
+    void rootFileIdReceivedFromSyncEngine(qint64 fileId, const QByteArray &instanceId);
 
     void slotEmitFinishedDelayed();
 
@@ -665,6 +668,7 @@ private:
 
     /// The remote file ID of the current folder.
     qint64 _rootFileId = 0;
+    QByteArray _rootFileIdInstanceId;
 };
 }
 

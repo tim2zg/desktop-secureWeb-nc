@@ -20,6 +20,11 @@ extension FileProviderExtension: NSFileProviderCustomAction {
                     return Progress()
                 }
 
+                guard dbManager.itemMetadataForRemoteAction(itemIdentifier) != nil else {
+                    completionHandler(NSFileProviderError(.cannotSynchronize))
+                    return Progress()
+                }
+
                 Task {
                     guard let userVisibleURL = try await manager?.getUserVisibleURL(for: itemIdentifier) else {
                         logger.error("Failed to get user-visible URL for item.", [.item: itemIdentifier])
@@ -27,7 +32,7 @@ extension FileProviderExtension: NSFileProviderCustomAction {
                         return
                     }
 
-                    guard let metadata = dbManager.itemMetadata(itemIdentifier) else {
+                    guard let metadata = dbManager.itemMetadataForRemoteAction(itemIdentifier) else {
                         logger.error("Failed to get metadata for item.", [.item: itemIdentifier])
                         completionHandler(NSFileProviderError(.cannotSynchronize))
                         return
@@ -54,16 +59,13 @@ extension FileProviderExtension: NSFileProviderCustomAction {
                     return Progress()
                 }
 
-                guard let metadata = dbManager.itemMetadata(itemIdentifier) else {
+                guard let metadata = dbManager.itemMetadataForRemoteAction(itemIdentifier) else {
                     logger.error("Failed to get metadata for open in browser action.", [.item: itemIdentifier])
                     completionHandler(NSFileProviderError(.noSuchItem))
                     return Progress()
                 }
 
-                // The numeric file id is required to build the deprecated
-                // fallback URL the main app uses when PROPFIND for the
-                // server-side `privatelink` property is unavailable. Without
-                // it, the main app would have nothing to open.
+                // The main app needs the numeric file ID to build the internal link.
                 guard !metadata.fileId.isEmpty else {
                     logger.error("Cannot open item in browser because the metadata has no fileId.", [.item: itemIdentifier])
                     completionHandler(NSFileProviderError(.noSuchItem))
@@ -89,17 +91,13 @@ extension FileProviderExtension: NSFileProviderCustomAction {
                     return Progress()
                 }
 
-                guard let metadata = dbManager.itemMetadata(itemIdentifier) else {
+                guard let metadata = dbManager.itemMetadataForRemoteAction(itemIdentifier) else {
                     logger.error("Failed to get metadata for copy internal link action.", [.item: itemIdentifier])
                     completionHandler(NSFileProviderError(.noSuchItem))
                     return Progress()
                 }
 
-                // The numeric file id is required to build the deprecated
-                // fallback URL the main app uses when PROPFIND for the
-                // server-side `privatelink` property is unavailable. Without
-                // it, the main app would have nothing to copy. Matches the
-                // equivalent guard in `case .openInBrowser`.
+                // The main app needs the numeric file ID to build the internal link.
                 guard !metadata.fileId.isEmpty else {
                     logger.error("Cannot copy internal link because the metadata has no fileId.", [.item: itemIdentifier])
                     completionHandler(NSFileProviderError(.noSuchItem))
@@ -241,6 +239,10 @@ extension FileProviderExtension: NSFileProviderCustomAction {
                         group.addTask {
                             guard let item = await Item.storedItem(identifier: identifier, account: ncAccount, remoteInterface: localNcKit, dbManager: dbManager, log: self.log) else {
                                 throw NSError.fileProviderErrorForNonExistentItem(withIdentifier: identifier)
+                            }
+
+                            guard !item.metadata.isPendingConflictCopy else {
+                                throw NSFileProviderError(.unsyncedEdits)
                             }
 
                             if item.metadata.directory {

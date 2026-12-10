@@ -26,32 +26,41 @@
 #include "csync_exclude.h"
 #include "csync.h"
 
+#include "owncloudpropagator.h"
+
 namespace
 {
 constexpr const char *editorNamesForDelayedUpload[] = {"PowerPDF"};
 constexpr const char *fileExtensionsToCheckIfOpenForSigning[] = {".pdf"};
 constexpr auto delayIntervalForSyncRetryForOpenedForSigningFilesSeconds = 60;
 constexpr auto delayIntervalForSyncRetryForFilesExceedQuotaSeconds = 60;
+
+constexpr bool isVirtualFileType(CSyncEnums::ItemType type)
+{
+    return type == ItemTypeVirtualFile || type == ItemTypeVirtualFileDownload || type == ItemTypeVirtualFileDehydration;
+}
 }
 
 namespace OCC {
 
 Q_LOGGING_CATEGORY(lcDisco, "nextcloud.sync.discovery", QtInfoMsg)
 
-ProcessDirectoryJob::ProcessDirectoryJob(DiscoveryPhase *data, PinState basePinState, qint64 lastSyncTimestamp, QObject *parent)
+ProcessDirectoryJob::ProcessDirectoryJob(DiscoveryPhase *data, PinState basePinState, QObject *parent)
     : QObject(parent)
-    , _lastSyncTimestamp(lastSyncTimestamp)
     , _discoveryData(data)
 {
     qCDebug(lcDisco) << data;
     computePinState(basePinState);
 }
 
-ProcessDirectoryJob::ProcessDirectoryJob(const PathTuple &path, const SyncFileItemPtr &dirItem, QueryMode queryLocal, QueryMode queryServer, qint64 lastSyncTimestamp, ProcessDirectoryJob *parent)
+ProcessDirectoryJob::ProcessDirectoryJob(const PathTuple &path,
+                                         const SyncFileItemPtr &dirItem,
+                                         QueryMode queryLocal,
+                                         QueryMode queryServer,
+                                         ProcessDirectoryJob *parent)
     : QObject(parent)
     , _dirItem(dirItem)
     , _dirParentItem(parent->_dirItem)
-    , _lastSyncTimestamp(lastSyncTimestamp)
     , _queryServer(queryServer)
     , _queryLocal(queryLocal)
     , _discoveryData(parent->_discoveryData)
@@ -61,14 +70,19 @@ ProcessDirectoryJob::ProcessDirectoryJob(const PathTuple &path, const SyncFileIt
     computePinState(parent->_pinState);
 }
 
-ProcessDirectoryJob::ProcessDirectoryJob(DiscoveryPhase *data, PinState basePinState, const PathTuple &path, const SyncFileItemPtr &dirItem, const SyncFileItemPtr &parentDirItem, QueryMode queryLocal, qint64 lastSyncTimestamp, QObject *parent)
-        : QObject(parent)
-        , _dirItem(dirItem)
-        , _dirParentItem(parentDirItem)
-        , _lastSyncTimestamp(lastSyncTimestamp)
-        , _queryLocal(queryLocal)
-        , _discoveryData(data)
-        , _currentFolder(path)
+ProcessDirectoryJob::ProcessDirectoryJob(DiscoveryPhase *data,
+                                         PinState basePinState,
+                                         const PathTuple &path,
+                                         const SyncFileItemPtr &dirItem,
+                                         const SyncFileItemPtr &parentDirItem,
+                                         QueryMode queryLocal,
+                                         QObject *parent)
+    : QObject(parent)
+    , _dirItem(dirItem)
+    , _dirParentItem(parentDirItem)
+    , _queryLocal(queryLocal)
+    , _discoveryData(data)
+    , _currentFolder(path)
 {
     qCDebug(lcDisco) << "PREPARING" << _currentFolder._server << _queryServer << _currentFolder._local << _queryLocal;
     computePinState(basePinState);
@@ -148,7 +162,7 @@ void ProcessDirectoryJob::process()
         // This is done in a second path in order to not depend on the order of
         // _localNormalQueryEntries.
         for (auto &e : _localNormalQueryEntries) {
-            if (!e.isVirtualFile) {
+            if (!e.isVirtualFile && !(e.type == ItemTypeSkipError && hasVirtualFileSuffix(e.name))) {
                 continue;
             }
             auto &suffixedEntry = entries[e.name];
@@ -163,7 +177,7 @@ void ProcessDirectoryJob::process()
                 if (!hasOtherData) {
                     entries.erase(e.name);
                 }
-            } else if (!hasOtherData) {
+            } else if (!hasOtherData && e.isVirtualFile) {
                 // Normally a lone local suffixed file would be processed under the
                 // unsuffixed name. In this special case it's under the suffixed name.
                 // To avoid lots of special casing, make sure PathTuple::addName()
@@ -231,6 +245,10 @@ void ProcessDirectoryJob::process()
         }
 
         const auto isBlacklisted = _queryServer == InBlackList || _discoveryData->isInSelectiveSyncBlackList(path._original) || isEncryptedFolderButE2eIsNotSetup;
+
+        if (_queryLocal == ParentNotChanged && FileSystem::isSymLink(_discoveryData->_localDir + path._local)) {
+            e.localEntry.isSymLink = true;
+        }
 
         const auto willBeExcluded = handleExcluded(path._target, e, entries, isHidden, isBlacklisted);
 
@@ -387,7 +405,14 @@ bool ProcessDirectoryJob::handleExcluded(const QString &path, const Entries &ent
 
     if (entries.localEntry.isSymLink) {
         /* Symbolic links are ignored. */
-        item->_errorString = tr("Symbolic links are not supported in syncing.");
+        item->_errorString = OwncloudPropagator::symlinkNotSupportedMessage();
+        if (entries.dbEntry.isValid() && !_discoveryData->_statedb->deleteFileRecord(entries.dbEntry.path(), true)) {
+            qCWarning(lcDisco) << "Failed to drop stale record for symlinked path" << entries.dbEntry.path();
+        }
+        // Keep the parent etags invalid, so the server folder behind the link is listed again.
+        if (entries.serverEntry.isValid() || entries.dbEntry.isValid()) {
+            _discoveryData->_statedb->schedulePathForRemoteDiscovery(path);
+        }
     } else {
         switch (excluded) {
         case CSYNC_NOT_EXCLUDED:
@@ -1084,6 +1109,11 @@ void ProcessDirectoryJob::processFileAnalyzeRemoteInfo(const SyncFileItemPtr &it
 
         const auto originalPathAdjusted = _discoveryData->adjustRenamedPath(originalPath, SyncFileItem::Up);
 
+        if (FileSystem::pathContainsSymlink(_discoveryData->_localDir, originalPathAdjusted)) {
+            qCInfo(lcDisco) << "Local source is a symlink, not a rename." << originalPathAdjusted;
+            return;
+        }
+
         if (!base.isDirectory()) {
             csync_file_stat_t buf;
             if (csync_vio_local_stat(_discoveryData->_localDir + originalPathAdjusted, &buf, true)) {
@@ -1366,6 +1396,15 @@ void ProcessDirectoryJob::processFileAnalyzeLocalInfo(
         }
         processFileFinalize(item, path, recurse, recurseQueryLocal, recurseQueryServer);
     };
+
+    if (localEntry.type == ItemTypeSkipError) {
+        _childIgnored = true;
+        item->_instruction = CSYNC_INSTRUCTION_IGNORE;
+        item->_status = SyncFileItem::SoftError;
+        item->_errorString = tr("Could not read local file. It will be checked again on a later sync.");
+        Q_EMIT _discoveryData->itemDiscovered(item);
+        return;
+    }
 
     if (!localEntry.isValid()) {
         if (_queryLocal == ParentNotChanged && dbEntry.isValid()) {
@@ -2028,13 +2067,9 @@ void ProcessDirectoryJob::processFileFinalize(
 #endif
     }
 
-    if (item->_instruction == CSyncEnums::CSYNC_INSTRUCTION_NONE &&
-        !item->isDirectory() &&
-        _discoveryData->_syncOptions._vfs &&
-        _discoveryData->_syncOptions._vfs->mode() == OCC::Vfs::Off &&
-        (item->_type == CSyncEnums::ItemTypeVirtualFile ||
-         item->_type == CSyncEnums::ItemTypeVirtualFileDownload ||
-         item->_type == CSyncEnums::ItemTypeVirtualFileDehydration)) {
+    const auto &vfs = _discoveryData->_syncOptions._vfs;
+    const auto vfsIsOff = vfs && vfs->mode() == Vfs::Off;
+    if (item->_instruction == CSYNC_INSTRUCTION_NONE && vfsIsOff && isVirtualFileType(item->_type)) {
         item->_instruction = CSyncEnums::CSYNC_INSTRUCTION_UPDATE_METADATA;
         item->_direction = SyncFileItem::Down;
         item->_type = CSyncEnums::ItemTypeFile;
@@ -2091,18 +2126,13 @@ void ProcessDirectoryJob::processFileFinalize(
         recurse = false;
     }
 
-    if (!(item->isDirectory() ||
-          (!_discoveryData->_syncOptions._vfs || _discoveryData->_syncOptions._vfs->mode() != OCC::Vfs::Off) ||
-          item->_type != CSyncEnums::ItemTypeVirtualFile ||
-          item->_type != CSyncEnums::ItemTypeVirtualFileDownload ||
-          item->_type != CSyncEnums::ItemTypeVirtualFileDehydration)) {
-        qCCritical(lcDisco()) << "wong item type for" << item->_file << item->_type;
+    if (vfsIsOff && isVirtualFileType(item->_type)) {
+        qCCritical(lcDisco()) << "Virtual file type with VFS disabled for" << item->_file << item->_type;
         Q_ASSERT(false);
     }
 
     if (recurse) {
-        auto job = new ProcessDirectoryJob(path, item, recurseQueryLocal, recurseQueryServer,
-            _lastSyncTimestamp, this);
+        auto job = new ProcessDirectoryJob(path, item, recurseQueryLocal, recurseQueryServer, this);
         job->setInsideEncryptedTree(isInsideEncryptedTree() || item->isEncrypted());
         if (removed) {
             job->setParent(_discoveryData);
@@ -2148,7 +2178,7 @@ void ProcessDirectoryJob::processBlacklisted(const PathTuple &path, const OCC::L
     qCInfo(lcDisco) << "Discovered (blacklisted) " << item->_file << item->_instruction << item->_direction << item->isDirectory();
 
     if (item->isDirectory() && item->_instruction != CSYNC_INSTRUCTION_IGNORE) {
-        auto job = new ProcessDirectoryJob(path, item, NormalQuery, InBlackList, _lastSyncTimestamp, this);
+        auto job = new ProcessDirectoryJob(path, item, NormalQuery, InBlackList, this);
         connect(job, &ProcessDirectoryJob::finished, this, &ProcessDirectoryJob::subJobFinished);
         _queuedJobs.push_back(job);
     } else {
@@ -2175,15 +2205,19 @@ bool ProcessDirectoryJob::checkPermissions(const OCC::SyncFileItemPtr &item)
             qCWarning(lcDisco) << "checkForPermission: Not allowed because you don't have permission to add subfolders to that folder:" << item->_file;
             item->_instruction = CSYNC_INSTRUCTION_IGNORE;
             item->_errorString = tr("Not allowed because you don't have permission to add subfolders to that folder");
-            // Do NOT schedule the new local folder for deletion: it may contain data the user just
-            // created and that exists nowhere else. (see read-only folder regression, issues #7797/#10099).
+            // The new local folder is kept, never deleted: it may contain data that exists
+            // nowhere else (issues #7797/#10099). The flag lets the UI show why it does not
+            // sync, while other ignored items (ignore list, "choose what to sync") stay silent.
+            item->_isUploadForbiddenItemKept = true;
             return false;
         } else if (!item->isDirectory() && !perms.hasPermission(RemotePermissions::CanAddFile)) {
             qCWarning(lcDisco) << "checkForPermission: Not allowed because you don't have permission to add files in that folder:" << item->_file;
             item->_instruction = CSYNC_INSTRUCTION_IGNORE;
             item->_errorString = tr("Not allowed because you don't have permission to add files in that folder");
-            // Do NOT schedule the new local file for deletion: it may be data the user just created
-            // and that exists nowhere else. (see read-only folder regression, issues #7797/#10099).
+            // The new local file is kept, never deleted: it may be data that exists nowhere
+            // else (issues #7797/#10099). The flag lets the UI show why it does not sync,
+            // while other ignored items (ignore list, "choose what to sync") stay silent.
+            item->_isUploadForbiddenItemKept = true;
             return false;
         }
         break;

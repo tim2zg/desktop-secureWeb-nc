@@ -152,6 +152,16 @@ void PropagateLocalRemove::start()
     const QString filename = propagator()->fullLocalPath(_item->_file);
     qCInfo(lcPropagateLocalRemove) << "Going to delete:" << filename;
 
+    if (propagator()->localPathContainsSymlink(_item->_file)) {
+        qCWarning(lcPropagateLocalRemove) << "Do not delete through a symlink, dropping the stale record" << _item->_file;
+        if (!propagator()->_journal->deleteFileRecord(_item->_originalFile, _item->isDirectory())) {
+            qCWarning(lcPropagateLocalRemove) << "could not delete file record from local DB" << _item->_originalFile;
+        }
+        propagator()->_journal->commit("Local remove symlink");
+        done(SyncFileItem::FileIgnored, OwncloudPropagator::symlinkNotSupportedMessage(), ErrorCategory::NoError);
+        return;
+    }
+
     if (propagator()->localFileNameClash(_item->_file)) {
         done(SyncFileItem::FileNameClash, tr("Could not remove %1 because of a local file name clash").arg(QDir::toNativeSeparators(filename)), ErrorCategory::GenericError);
         return;
@@ -162,7 +172,7 @@ void PropagateLocalRemove::start()
     if (propagator()->syncOptions()._vfs->mode() != OCC::Vfs::WindowsCfApi) {
         moveToTrashIsFeasible = false;
     }
-    const auto fileInfo = QFileInfo{filename};
+    auto fileInfo = QFileInfo{filename};
     if (fileInfo.isDir()) {
         try {
             if (FileSystem::isFolderReadOnly(fileInfo.filesystemAbsolutePath())) {
@@ -186,20 +196,24 @@ void PropagateLocalRemove::start()
             moveToTrashIsFeasible = false;
         }
     }
+    auto removedByTrash = false;
     if (_moveToTrash && moveToTrashIsFeasible) {
         if (FileSystem::fileExists(filename, fileInfo)) {
             const auto parentFolderPath = fileInfo.dir().absolutePath();
             const auto parentPermissionsHandler = FileSystem::FilePermissionsRestore{parentFolderPath, FileSystem::FolderPermissions::ReadWrite};
 
-            if (!FileSystem::moveToTrash(filename, &removeError)) {
+            removedByTrash = FileSystem::moveToTrash(filename, &removeError);
+            if (!removedByTrash) {
                 qCWarning(lcPropagateLocalRemove()) << "move to trash failed" << filename << removeError;
-                done(SyncFileItem::NormalError, tr("Temporary error when removing local item removed from server."), ErrorCategory::GenericError);
-                return;
+                // The trash operation may have removed the item despite reporting failure.
+                fileInfo.refresh();
             }
         } else {
             qCWarning(lcPropagateLocalRemove()) << "move to trash failed" << filename << "was already deleted";
+            removedByTrash = true;
         }
-    } else {
+    }
+    if (!removedByTrash) {
         if (_item->isDirectory()) {
             if (FileSystem::fileExists(filename, fileInfo) && !removeRecursively(QString())) {
                 done(SyncFileItem::NormalError, tr("Temporary error when removing local item removed from server."), ErrorCategory::GenericError);
@@ -244,6 +258,12 @@ void PropagateLocalMkdir::setDeleteExistingFile(bool enabled)
 
 void PropagateLocalMkdir::startLocalMkdir()
 {
+    if (propagator()->localPathContainsSymlink(_item->_file)) {
+        qCWarning(lcPropagateLocalMkdir) << "Do not create a folder through a symlink" << _item->_file;
+        done(SyncFileItem::FileIgnored, OwncloudPropagator::symlinkNotSupportedMessage(), ErrorCategory::NoError);
+        return;
+    }
+
     QDir newDir(propagator()->fullLocalPath(_item->_file));
     QString newDirStr = QDir::toNativeSeparators(newDir.path());
 
@@ -386,6 +406,16 @@ void PropagateLocalRename::start()
 
     auto &vfs = propagator()->syncOptions()._vfs;
     const auto previousNameInDb = propagator()->adjustRenamedPath(_item->_file);
+
+    for (const auto &path : {previousNameInDb, _item->_renameTarget}) {
+        if (!propagator()->localPathContainsSymlink(path)) {
+            continue;
+        }
+        qCWarning(lcPropagateLocalRename) << "Do not rename through a symlink" << path;
+        done(SyncFileItem::FileIgnored, OwncloudPropagator::symlinkNotSupportedMessage(), ErrorCategory::NoError);
+        return;
+    }
+
     const auto existingFile = propagator()->fullLocalPath(previousNameInDb);
     const auto targetFile = propagator()->fullLocalPath(_item->_renameTarget);
     const auto originalFile = propagator()->fullLocalPath(_item->_originalFile);

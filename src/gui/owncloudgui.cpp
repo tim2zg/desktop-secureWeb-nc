@@ -25,7 +25,6 @@
 #include "filedetails/sharemodel.h"
 #include "filedetails/sortedsharemodel.h"
 #include "folderman.h"
-#include "tray/usermodel.h"
 #include "governance/applygovernancelabel.h"
 #include "governance/deletegovernancelabel.h"
 #include "governance/getavailablegovernancelabels.h"
@@ -45,7 +44,8 @@
 #include "theme.h"
 #include "tray/trayaccountappsmodel.h"
 #include "tray/trayactivationpolicy.h"
-#include "wheelhandler.h"
+#include "tray/usermodel.h"
+#include "windowshortcutfilter.h"
 #include "wizard/accountwizardcontroller.h"
 
 #include "filesystem.h"
@@ -120,13 +120,19 @@ ownCloudGui::ownCloudGui(Application *parent)
     connect(_tray.data(), &Systray::openSettings,
         this, &ownCloudGui::slotShowSettings);
 
+    auto *const windowShortcutFilter = new WindowShortcutFilter(this);
+    connect(windowShortcutFilter, &WindowShortcutFilter::settingsRequested, this, &ownCloudGui::slotShowSettings);
+    qApp->installEventFilter(windowShortcutFilter);
+
 #ifdef Q_OS_MACOS
     connect(_tray.data(), &Systray::openSettingsForSandboxReapproval,
         this, &ownCloudGui::slotShowSettingsForSandboxReapproval);
 #endif
 
-    connect(_tray.data(), &Systray::shutdown,
-        this, &QCoreApplication::quit);
+    connect(_tray.data(), &Systray::shutdown, this, [] {
+        qCInfo(lcOwnCloudGui) << "Quitting because the user chose to quit from the tray menu";
+        QCoreApplication::quit();
+    });
 
     ProgressDispatcher *pd = ProgressDispatcher::instance();
     connect(pd, &ProgressDispatcher::progressInfo, this,
@@ -154,7 +160,6 @@ ownCloudGui::ownCloudGui(Application *parent)
     qmlRegisterType<ActivityListModel>("com.nextcloud.desktopclient", 1, 0, "ActivityListModel");
     qmlRegisterType<FileActivityListModel>("com.nextcloud.desktopclient", 1, 0, "FileActivityListModel");
     qmlRegisterType<SortedActivityListModel>("com.nextcloud.desktopclient", 1, 0, "SortedActivityListModel");
-    qmlRegisterType<WheelHandler>("com.nextcloud.desktopclient", 1, 0, "WheelHandler");
     qmlRegisterType<CallStateChecker>("com.nextcloud.desktopclient", 1, 0, "CallStateChecker");
     qmlRegisterType<NotificationSoundPlayer>("com.nextcloud.desktopclient", 1, 0, "NotificationSoundPlayer");
     qmlRegisterType<Quick::DateFieldBackend>("com.nextcloud.desktopclient", 1, 0, "DateFieldBackend");
@@ -869,7 +874,7 @@ void ownCloudGui::slotMoveItem(const QString &localPath, const QString &defaultT
 }
 
 #ifdef BUILD_FILE_PROVIDER_MODULE
-void ownCloudGui::slotOpenItemInBrowserFromFileProvider(const QString &fileId, const QString &remoteItemPath, const QString &fileProviderDomainIdentifier)
+void ownCloudGui::slotOpenItemInBrowserFromFileProvider(const QString &fileId, const QString &, const QString &fileProviderDomainIdentifier)
 {
     const auto accountState = AccountManager::instance()->accountFromFileProviderDomainIdentifier(fileProviderDomainIdentifier);
     if (!accountState) {
@@ -883,21 +888,15 @@ void ownCloudGui::slotOpenItemInBrowserFromFileProvider(const QString &fileId, c
         return;
     }
 
-    // Reuse the same helper the classic sync uses for `SocketApi::command_OPEN_PRIVATE_LINK`:
-    // a PROPFIND for the server-side `privatelink` property, falling back to the deprecated
-    // link assembled from the numeric file id. The callback may run with an empty URL when
-    // both lookups fail (see `fetchPrivateLinkUrl` in libsync/networkjobs.cpp) — guard against
-    // calling `openBrowser` with an empty URL in that case.
-    fetchPrivateLinkUrl(account, remoteItemPath, fileId.toUtf8(), this, [](const QString &url) {
-        if (url.isEmpty()) {
-            qCWarning(lcOwnCloudGui) << "Cannot open item in browser: no private link URL resolved.";
-            return;
-        }
-        Utility::openBrowser(url);
-    });
+    const auto url = account->internalLinkUrl(fileId.toUtf8());
+    if (url.isEmpty()) {
+        qCWarning(lcOwnCloudGui) << "Cannot open item in browser: no file ID.";
+        return;
+    }
+    Utility::openBrowser(url);
 }
 
-void ownCloudGui::slotCopyInternalLinkFromFileProvider(const QString &fileId, const QString &remoteItemPath, const QString &fileProviderDomainIdentifier)
+void ownCloudGui::slotCopyInternalLinkFromFileProvider(const QString &fileId, const QString &, const QString &fileProviderDomainIdentifier)
 {
     const auto accountState = AccountManager::instance()->accountFromFileProviderDomainIdentifier(fileProviderDomainIdentifier);
 
@@ -913,28 +912,15 @@ void ownCloudGui::slotCopyInternalLinkFromFileProvider(const QString &fileId, co
         return;
     }
 
-    // Reuse the same helper the classic sync uses for `SocketApi::command_COPY_PRIVATE_LINK`:
-    // a PROPFIND for the server-side `privatelink` property, falling back to the deprecated
-    // link assembled from the numeric file id. The callback may run with an empty URL when
-    // both lookups fail (see `fetchPrivateLinkUrl` in libsync/networkjobs.cpp); guard against
-    // writing an empty string to the clipboard in that case. Capturing `this` is safe because
-    // `fetchPrivateLinkUrl` parents the underlying job to `this` and silently drops the
-    // callback if `this` is destroyed first; `_tray` is a `QPointer<Systray>` and degrades
-    // to null cleanly if the tray was torn down between fetch and callback.
-    fetchPrivateLinkUrl(account, remoteItemPath, fileId.toUtf8(), this, [this](const QString &url) {
-        if (url.isEmpty()) {
-            qCWarning(lcOwnCloudGui) << "Cannot copy internal link: no private link URL resolved.";
-            return;
-        }
-
-        QGuiApplication::clipboard()->setText(url);
-
-        if (_tray) {
-            _tray->showMessage(tr("Internal link copied"),
-                               tr("The internal link has been copied to the clipboard."),
-                               QSystemTrayIcon::Information);
-        }
-    });
+    const auto url = account->internalLinkUrl(fileId.toUtf8());
+    if (url.isEmpty()) {
+        qCWarning(lcOwnCloudGui) << "Cannot copy internal link: no file ID.";
+        return;
+    }
+    QGuiApplication::clipboard()->setText(url.toString(QUrl::FullyEncoded));
+    if (_tray) {
+        _tray->showMessage(tr("Internal link copied"), tr("The internal link has been copied to the clipboard."), QSystemTrayIcon::Information);
+    }
 }
 #endif
 
