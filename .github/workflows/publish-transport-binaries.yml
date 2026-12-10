@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Publish SecureWeb transport binaries
+on:
+  push:
+    branches: ['ci/secureweb-helper-*']
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Publish the verified binary-only dependency release
+        working-directory: transport
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          revision="$(cat secureweb-core-revision.txt)"
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          tag="secureweb-helper-${revision:0:12}"
+          [[ "$GITHUB_REF" == "refs/heads/ci/$tag" ]]
+          sha256sum --check --strict SHA256SUMS.txt
+          assets=(secureweb-desktop-transport-linux-x86_64 secureweb-desktop-transport.exe SHA256SUMS.txt secureweb-core-revision.txt)
+          printf 'Build dependency for the Nextcloud SecureWeb desktop releases.\n\nSecureWeb source commit: %s\n' "$revision" > notes.md
+          if existing="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,targetCommitish)"; then
+            jq -e --arg revision "$GITHUB_SHA" '.isDraft and .targetCommitish == $revision' <<< "$existing" >/dev/null
+            gh release upload "$tag" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$tag" --draft=false --prerelease --latest=false --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "SecureWeb desktop transport ${revision:0:12}" --notes-file notes.md
+          fi

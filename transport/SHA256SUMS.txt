@@ -1,0 +1,3 @@
+0912e415325c0c5cc662e692cc9711a965f205ff9dafad37f214bf7a02b8169b  secureweb-desktop-transport.exe
+12b2f9bb816d7228fccab437dba235c7b61a6f378f4532cb025cde0d0f72fdef  secureweb-desktop-transport-linux-x86_64
+ca190a80fc95562a16137aef06fdb83e17caf301b8f3c4b8e7c676a95080946c  secureweb-core-revision.txt
