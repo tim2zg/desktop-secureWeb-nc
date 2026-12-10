@@ -90,7 +90,7 @@ jobs:
           set -e
           if [[ "$status" != 0 ]]; then
             errors="$(grep -Ei 'error:|CMake Error|No space left|cannot stat|failed to|FAILED:' "$build_log" |
-              sed -E 's#https?://[^[:space:]]+#[url]#g' | tail -n 12 | cut -c1-450)"
+              sed -E 's#https?://[^[:space:]]+#[url]#g' | tail -n 12 | cut -c1-450)" || errors=
             errors="${errors//%/%25}"
             errors="${errors//$'\r'/%0D}"
             errors="${errors//$'\n'/%0A}"
@@ -129,8 +129,17 @@ jobs:
           helper=squashfs-root/usr/bin/secureweb-desktop-transport
           test -x "$helper"
           printf '%s  %s\n' "$SECUREWEB_HELPER_SHA256" "$helper" | sha256sum --check --strict
-          QT_QPA_PLATFORM=offscreen APPDIR="$PWD/squashfs-root" \
-            timeout 30s ./squashfs-root/AppRun --version
+          test -f squashfs-root/usr/plugins/platforms/libqoffscreen.so
+          if ! version_output="$(QT_QPA_PLATFORM=offscreen APPDIR="$PWD/squashfs-root" \
+            timeout 30s ./squashfs-root/AppRun --version 2>&1)"; then
+            errors="$(sed -E 's#https?://[^[:space:]]+#[url]#g' <<< "$version_output" | tail -n 10 | cut -c1-450)"
+            errors="${errors//%/%25}"
+            errors="${errors//$'\r'/%0D}"
+            errors="${errors//$'\n'/%0A}"
+            printf '::error title=Packaged Nextcloud did not start::%s\n' "${errors:-No launcher output.}"
+            exit 1
+          fi
+          printf '%s\n' "$version_output"
           status=0
           output="$(env -u LD_LIBRARY_PATH "$helper" 2>&1)" || status=$?
           if [[ "$status" != 1 || "$output" != *"usage: secureweb-desktop-transport --profile "* ]]; then

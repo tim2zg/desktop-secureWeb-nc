@@ -116,6 +116,10 @@ cp -r ./squashfs-root ./linuxdeploy-plugin-qt-squashfs-root
 
 export PATH=${QT_BASE_DIR}/bin:${PATH}
 export QML_SOURCES_PATHS=${DESKTOP_CLIENT_ROOT}/src/gui
+if [[ -x usr/bin/secureweb-desktop-transport ]]; then
+    # The release smoke test starts the packaged client without a display.
+    export EXTRA_PLATFORM_PLUGINS="${EXTRA_PLATFORM_PLUGINS:+$EXTRA_PLATFORM_PLUGINS;}libqoffscreen.so"
+fi
 ./linuxdeploy-plugin-qt-squashfs-root/AppRun --appdir=AppDir
 
 ./linuxdeploy-squashfs-root/AppRun --desktop-file=${DESKTOP_FILE} \
