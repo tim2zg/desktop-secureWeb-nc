@@ -1,0 +1,194 @@
+# SPDX-FileCopyrightText: 2024 Nextcloud GmbH and Nextcloud contributors
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Linux AppImage smoke diagnostic
+on:
+  push:
+    branches: [ci/diagnose-appimage-smoke]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-appimage-smoke-diagnostic-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Linux Appimage Package
+    runs-on: ubuntu-latest
+    container: ghcr.io/nextcloud/continuous-integration-client-appimage-qt6:client-appimage-el9-6.11.2-4
+    env:
+      PACKAGE_RELEASE: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Test AppImage icon and desktop entry
+        run: PATH="$PATH:/root/linux-gcc-x86_64/dev-utils/bin" python3 admin/linux/tests/test_appimage_icon.py
+
+      - name: Stage pinned SecureWeb helper
+        id: stage-secureweb
+        if: env.PACKAGE_RELEASE == 'true'
+        shell: bash
+        run: |
+          metadata="$(python3 - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          helper = json.loads(Path(".secureweb-desktop-helper").read_text(encoding="utf-8"))
+          tag = helper["tag"]
+          source = helper["source"]
+          digest = helper["linux_sha256"]
+          if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", tag):
+              raise SystemExit("Invalid SecureWeb helper release tag")
+          if not re.fullmatch(r"[0-9a-f]{40}", source):
+              raise SystemExit("Invalid SecureWeb helper source commit")
+          if not re.fullmatch(r"[0-9a-f]{64}", digest):
+              raise SystemExit("Invalid SecureWeb Linux helper SHA-256")
+          print(tag, source, digest)
+          PY
+          )"
+          read -r tag source digest <<< "$metadata"
+          printf 'Using SecureWeb helper from %s\n' "$source"
+          download="$(mktemp)"
+          trap 'rm -f -- "$download"' EXIT
+          curl --fail --location --silent --show-error --retry 3 \
+            --proto '=https' --proto-redir '=https' --output "$download" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/secureweb-desktop-transport-linux-x86_64"
+          printf '%s  %s\n' "$digest" "$download" | sha256sum --check --strict
+          install -D -m 0755 "$download" secureweb-bin/secureweb-desktop-transport
+          printf 'sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Configure, compile and package
+        id: build-appimage
+        shell: bash
+        env:
+          PR_ID: ${{ github.event.number }}
+        run: |
+          build_log="$(mktemp)"
+          trap 'rm -f -- "$build_log"' EXIT
+          set +e
+          BUILDNR="$GITHUB_RUN_ID" VERSION_SUFFIX="${GITHUB_HEAD_REF:-secureweb}" \
+            BUILD_UPDATER=ON DESKTOP_CLIENT_ROOT="$PWD" EXECUTABLE_NAME=nextcloud \
+            QT_BASE_DIR=/root/linux-gcc-x86_64 bash ./admin/linux/build-appimage.sh 2>&1 | tee "$build_log"
+          status="${PIPESTATUS[0]}"
+          set -e
+          if [[ "$status" != 0 ]]; then
+            errors="$(grep -Ei 'error:|CMake Error|No space left|cannot stat|failed to|FAILED:' "$build_log" |
+              sed -E 's#https?://[^[:space:]]+#[url]#g' | tail -n 12 | cut -c1-450)"
+            errors="${errors//%/%25}"
+            errors="${errors//$'\r'/%0D}"
+            errors="${errors//$'\n'/%0A}"
+            printf '::error title=AppImage build failed::%s\n' "${errors:-See the AppImage build log.}"
+          fi
+          exit "$status"
+
+      - name: Upload pull request AppImage
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextcloud-appimage-pr-${{ github.event.number }}
+          path: ${{ steps.build-appimage.outputs.APPIMAGE_NAME }}
+          overwrite: true
+          if-no-files-found: error
+          compression-level: 0 # squashfs is already compressed
+
+      - name: Name release AppImage
+        if: env.PACKAGE_RELEASE == 'true'
+        env:
+          APPIMAGE: ${{ steps.build-appimage.outputs.APPIMAGE_NAME }}
+        run: mv -- "$APPIMAGE" nextcloud-secureweb-linux-x86_64.AppImage
+
+      - name: Verify packaged client and helper
+        if: env.PACKAGE_RELEASE == 'true'
+        shell: bash
+        env:
+          SECUREWEB_HELPER_SHA256: ${{ steps.stage-secureweb.outputs.sha256 }}
+        run: |
+          appimage="$PWD/nextcloud-secureweb-linux-x86_64.AppImage"
+          scratch="$(mktemp -d)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          cd "$scratch"
+          annotate_log() {
+            local title="$1"
+            python3 - "$title" "$2" <<'ANNOTATE'
+          from pathlib import Path
+          import re
+          import sys
+
+          title, log = sys.argv[1:]
+          lines = Path(log).read_text(errors="replace").splitlines()
+          report = []
+          for line in lines[-28:]:
+              line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line)
+              line = re.sub(r"https?://[^\s\"'<>]+", "[url redacted]", line)
+              line = re.sub(r"(?i)(authorization|token|secret|password|sig)[=: ]+\S+",
+                            r"\1=[redacted]", line)
+              if line.strip():
+                  report.append(line.strip()[:430])
+          details = "\n".join(report).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::error title={title}::{details}")
+          ANNOTATE
+          }
+          ulimit -c 0
+          if "$appimage" --appimage-extract > extract.log 2>&1; then
+            echo "Extracted final AppImage"
+          else
+            status=$?
+            annotate_log "AppImage extraction" extract.log
+            exit "$status"
+          fi
+          test -x squashfs-root/usr/bin/nextcloud
+          helper=squashfs-root/usr/bin/secureweb-desktop-transport
+          test -x "$helper"
+          printf '%s  %s\n' "$SECUREWEB_HELPER_SHA256" "$helper" | sha256sum --check --strict
+          appdir="$PWD/squashfs-root"
+          {
+            echo "Packaged Qt platform plugins:"
+            find "$appdir/usr/plugins/platforms" -maxdepth 1 -name 'libq*.so' -printf '%f\n' | sort
+          } > apprun.log
+          cat apprun.log
+          if QT_DEBUG_PLUGINS=1 QT_QPA_PLATFORM=offscreen APPDIR="$appdir" \
+            timeout 30s "$appdir/AppRun" --version >> apprun.log 2>&1; then
+            tail -n 4 apprun.log
+          else
+            status=$?
+            annotate_log "Qt offscreen AppRun failed" apprun.log
+            if command -v xvfb-run >/dev/null && [[ -f "$appdir/usr/plugins/platforms/libqxcb.so" ]]; then
+              if QT_DEBUG_PLUGINS=1 QT_QPA_PLATFORM=xcb APPDIR="$appdir" \
+                xvfb-run -a timeout 30s "$appdir/AppRun" --version > retry.log 2>&1; then
+                echo "::notice::Packaged xcb AppRun runs under xvfb"
+              else
+                annotate_log "Qt AppRun under xvfb" retry.log
+              fi
+            elif command -v runuser >/dev/null && [[ "$(id -u)" == 0 ]] && id nobody >/dev/null 2>&1; then
+              chmod a+rx "$scratch"
+              install -d -m 0700 -o nobody "$scratch/nonroot-config"
+              if runuser -u nobody -- env XDG_CONFIG_HOME="$scratch/nonroot-config" \
+                QT_DEBUG_PLUGINS=1 QT_QPA_PLATFORM=offscreen APPDIR="$appdir" \
+                timeout 30s "$appdir/AppRun" --version > retry.log 2>&1; then
+                echo "::notice::Packaged offscreen AppRun runs as an unprivileged user"
+              else
+                annotate_log "Qt AppRun as an unprivileged user" retry.log
+              fi
+            fi
+            exit "$status"
+          fi
+          status=0
+          output="$(env -u LD_LIBRARY_PATH "$helper" 2>&1)" || status=$?
+          if [[ "$status" != 1 || "$output" != *"usage: secureweb-desktop-transport --profile "* ]]; then
+            printf '%s\n' "$output" >&2
+            exit 1
+          fi
+
+      - name: Upload release AppImage
+        if: env.PACKAGE_RELEASE == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextcloud-linux
+          path: nextcloud-secureweb-linux-x86_64.AppImage
+          if-no-files-found: error
+          compression-level: 0
