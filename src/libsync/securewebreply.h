@@ -14,6 +14,8 @@ class OWNCLOUDSYNC_EXPORT SecureWebReply : public QNetworkReply
 {
     Q_OBJECT
 public:
+    static constexpr qint64 MaxBodySize = 32 * 1024 * 1024;
+
     SecureWebReply(QNetworkAccessManager::Operation operation, const QNetworkRequest &request, QIODevice *data,
         const QString &profile, QObject *parent, const QString &program = {});
     /** @brief Returns the profile selected when the network layer first starts. */
@@ -30,5 +32,6 @@ private:
     QByteArray _output;
     QByteArray _body;
     qint64 _position = 0;
+    qint64 _uploadSize = 0;
 };
 }

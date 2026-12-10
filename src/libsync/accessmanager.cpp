@@ -119,23 +119,26 @@ QNetworkReply *AccessManager::createRequest(QNetworkAccessManager::Operation op,
     }
 
     if (const auto profile = SecureWebReply::profilePath(); !profile.isEmpty()) {
-        const auto cookies = cookieJar()->cookiesForUrl(newRequest.url());
-        if (!cookies.isEmpty() && !newRequest.hasRawHeader("Cookie")) {
+        if (newRequest.attribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Automatic).toInt() == QNetworkRequest::Automatic
+            && !newRequest.hasRawHeader("Cookie")) {
+            const auto cookies = cookieJar()->cookiesForUrl(newRequest.url());
             QByteArray header;
             for (const auto &cookie : cookies) {
                 if (!header.isEmpty()) { header += "; "; }
                 header += cookie.toRawForm(QNetworkCookie::NameAndValueOnly);
             }
-            newRequest.setRawHeader("Cookie", header);
+            if (!header.isEmpty()) {
+                newRequest.setRawHeader("Cookie", header);
+            }
         }
         const auto reply = new SecureWebReply(op, newRequest, outgoingData, profile, this);
-        connect(reply, &QNetworkReply::metaDataChanged, this, [this, reply] {
-            for (const auto &pair : reply->rawHeaderPairs()) {
-                if (pair.first.compare("set-cookie", Qt::CaseInsensitive) == 0) {
-                    cookieJar()->setCookiesFromUrl(QNetworkCookie::parseCookies(pair.second), reply->url());
+        if (newRequest.attribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Automatic).toInt() == QNetworkRequest::Automatic) {
+            connect(reply, &QNetworkReply::metaDataChanged, this, [this, reply] {
+                for (const auto &value : reply->headers().values(QHttpHeaders::WellKnownHeader::SetCookie)) {
+                    cookieJar()->setCookiesFromUrl(QNetworkCookie::parseCookies(value), reply->url());
                 }
-            }
-        });
+            });
+        }
         return reply;
     }
     const auto reply = QNetworkAccessManager::createRequest(op, newRequest, outgoingData);

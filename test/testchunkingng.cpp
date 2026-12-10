@@ -11,6 +11,7 @@
 #include "syncenginetestutils.h"
 
 #include <owncloudpropagator.h>
+#include <securewebreply.h>
 #include <syncengine.h>
 
 #include <QtTest>
@@ -105,6 +106,24 @@ private Q_SLOTS:
         const auto firstChunkName = chunkMap.first().name;
         const auto expectedChunkName = QStringLiteral("%1").arg(1, 5, 10, QChar('0'));
         QCOMPARE(firstChunkName, expectedChunkName);
+    }
+
+    void testTransportChunkLimit()
+    {
+        SyncOptions options;
+        options.setMinChunkSize(64 * 1024 * 1024);
+        options.limitChunkSizes(SecureWebReply::MaxBodySize);
+        QCOMPARE(options.minChunkSize(), SecureWebReply::MaxBodySize);
+        QCOMPARE(options._initialChunkSize, SecureWebReply::MaxBodySize);
+        QCOMPARE(options.maxChunkSize(), SecureWebReply::MaxBodySize);
+
+        SyncOptions smallerServerChunks;
+        constexpr auto serverLimit = 10 * 1024 * 1024;
+        smallerServerChunks._initialChunkSize = serverLimit;
+        smallerServerChunks.setMaxChunkSize(serverLimit);
+        smallerServerChunks.limitChunkSizes(SecureWebReply::MaxBodySize);
+        QCOMPARE(smallerServerChunks._initialChunkSize, serverLimit);
+        QCOMPARE(smallerServerChunks.maxChunkSize(), serverLimit);
     }
 
     void testFileUpload()

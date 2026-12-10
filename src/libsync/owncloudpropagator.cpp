@@ -24,6 +24,7 @@
 #include "discoveryphase.h"
 #include "syncfileitem.h"
 #include "foldermetadata.h"
+#include "securewebreply.h"
 
 #ifdef Q_OS_WIN
 #include <windef.h>
@@ -795,7 +796,10 @@ const SyncOptions &OwncloudPropagator::syncOptions() const
 void OwncloudPropagator::setSyncOptions(const SyncOptions &syncOptions)
 {
     _syncOptions = syncOptions;
-    _chunkSize = syncOptions._initialChunkSize;
+    if (!SecureWebReply::profilePath().isEmpty()) {
+        _syncOptions.limitChunkSizes(SecureWebReply::MaxBodySize);
+    }
+    _chunkSize = _syncOptions._initialChunkSize;
 }
 
 bool OwncloudPropagator::localFileNameClash(const QString &relFile)

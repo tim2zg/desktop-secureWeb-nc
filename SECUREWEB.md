@@ -4,12 +4,49 @@ SPDX-License-Identifier: GPL-2.0-or-later
 -->
 # SecureWeb desktop clients
 
-Last updated: 2026-10-17
+Last updated: 2026-12-10
 
 Audience: desktop users and homelab operators. These client forks add a native
 v2 envelope transport to Nextcloud Desktop and Element Desktop. Initial packages
 are Windows x64 prereleases. Native application encryption and permissions remain
 separate from SecureWeb transport protection.
+
+## Build the current Nextcloud connector
+
+For a source build paired with the current `tim2zg/secureWeb` checkout, follow
+[Nextcloud Desktop through SecureWeb](https://github.com/tim2zg/secureWeb/blob/main/docs/NEXTCLOUD-DESKTOP.md).
+In a shared development workspace the guide is at
+`../secureWeb/docs/NEXTCLOUD-DESKTOP.md`. Build and run the matching
+`secureweb-desktop-transport` beside the Desktop executable. The configuration
+tool creates a gateway file and the matching client profile with a scoped
+desktop session. Use that profile with `SECUREWEB_NEXTCLOUD_PROFILE` and the
+Nextcloud username and app password.
+
+The CMake install step also accepts a matching helper staged at
+`secureweb-bin/secureweb-desktop-transport` in the source tree before
+configuration. On Windows stage the `.exe` variant there. This install mode
+uses the fork's release process for updates.
+
+The standalone Qt target validates the adapter in a small build.
+
+```sh
+cmake -S secureweb-tests -B build/secureweb-tests
+cmake --build build/secureweb-tests
+ctest --test-dir build/secureweb-tests --output-on-failure
+```
+
+For an end-to-end run against a test Nextcloud account, give the test the
+matching helper and profile paths via `SECUREWEB_TEST_HELPER` and
+`SECUREWEB_TEST_PROFILE`. Set `SECUREWEB_TEST_DAV_URL` to a writable DAV
+directory ending in a slash. Supply the test account's Basic authorization
+header value in `SECUREWEB_TEST_BASIC_AUTH` and optionally set
+`SECUREWEB_TEST_STATUS_URL` for the account origin's `status.php`. The test
+creates, reads, moves and deletes a temporary file in that directory.
+
+The steps below describe the pinned Windows prerelease connector and its JWT
+provisioning.
+
+## Pinned Windows prerelease
 
 Windows x64 previews:
 [Nextcloud Desktop](https://github.com/tim2zg/desktop-secureWeb-nc/releases/tag/secureweb-desktop-v0.1.0)

@@ -85,6 +85,9 @@ public:
      */
     void verifyChunkSizes();
 
+    /** Constrain the initial and adaptive chunk sizes to a transport's body limit. */
+    void limitChunkSizes(qint64 maxSize);
+
     /** A regular expression to match file names
      * If no pattern is provided the default is an invalid regular expression.
      */

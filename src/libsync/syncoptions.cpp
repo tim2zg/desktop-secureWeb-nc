@@ -73,6 +73,14 @@ void SyncOptions::verifyChunkSizes()
     _maxChunkSize = qMax(_maxChunkSize, _initialChunkSize);
 }
 
+void SyncOptions::limitChunkSizes(qint64 maxSize)
+{
+    Q_ASSERT(maxSize > 0);
+    _initialChunkSize = qBound(1LL, _initialChunkSize, maxSize);
+    _minChunkSize = qBound(1LL, _minChunkSize, _initialChunkSize);
+    _maxChunkSize = qBound(_initialChunkSize, _maxChunkSize, maxSize);
+}
+
 QRegularExpression SyncOptions::fileRegex() const
 {
     return _fileRegex;

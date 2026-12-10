@@ -5,18 +5,33 @@
 #include "securewebreply.h"
 #include <QCoreApplication>
 #include <QFileInfo>
+#include <QHttpHeaders>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPointer>
 #include <QStandardPaths>
 #include <QTimer>
 #include <cstring>
 
 namespace OCC {
 namespace {
-constexpr qint64 MaxBody = 32 * 1024 * 1024;
 constexpr qint64 MaxOutput = 48 * 1024 * 1024;
 constexpr int TimeoutMs = 80000;
+
+bool isRedirect(int status)
+{
+    switch (status) {
+    case 301:
+    case 302:
+    case 303:
+    case 307:
+    case 308:
+        return true;
+    default:
+        return false;
+    }
+}
 }
 
 QString SecureWebReply::profilePath()
@@ -40,7 +55,7 @@ SecureWebReply::SecureWebReply(QNetworkAccessManager::Operation operation, const
     setUrl(request.url());
     setOperation(operation);
     open(QIODevice::ReadOnly | QIODevice::Unbuffered);
-    QTimer::singleShot(0, this, [this, operation, request, data, profile, program] {
+    QTimer::singleShot(0, this, [this, operation, request, upload = QPointer<QIODevice>(data), hasUpload = data != nullptr, profile, program] {
         if (isFinished()) { return; }
         QByteArray method;
         switch (operation) {
@@ -53,18 +68,33 @@ SecureWebReply::SecureWebReply(QNetworkAccessManager::Operation operation, const
         default: fail(ProtocolInvalidOperationError, QStringLiteral("Unsupported SecureWeb method")); return;
         }
         QByteArray body;
-        if (data) {
-            if (data->isSequential()) {
+        if (hasUpload) {
+            if (!upload) {
+                fail(OperationCanceledError, QStringLiteral("SecureWeb upload device was closed"));
+                return;
+            }
+            if (upload->isSequential() || !upload->isReadable()) {
                 fail(ProtocolInvalidOperationError, QStringLiteral("SecureWeb requires a bounded upload device")); return;
             }
-            body = data->read(MaxBody + 1);
-            if (body.size() > MaxBody || !data->atEnd()) {
+            const auto remaining = upload->size() - upload->pos();
+            if (remaining > MaxBodySize) {
                 fail(ContentOperationNotPermittedError, QStringLiteral("SecureWeb transfer exceeds 32 MiB; use upload chunks")); return;
             }
+            if (remaining < 0) {
+                fail(ProtocolInvalidOperationError, QStringLiteral("Invalid SecureWeb upload length"));
+                return;
+            }
+            body = upload->read(remaining);
+            if (body.size() != remaining || !upload->atEnd()) {
+                fail(UnknownNetworkError, QStringLiteral("SecureWeb could not read the complete upload body"));
+                return;
+            }
+            _uploadSize = body.size();
         }
         QJsonArray headers;
-        for (const auto &name : request.rawHeaderList()) {
-            headers.append(QJsonArray{QString::fromLatin1(name), QString::fromLatin1(request.rawHeader(name))});
+        const auto requestHeaders = request.headers();
+        for (qsizetype i = 0; i < requestHeaders.size(); ++i) {
+            headers.append(QJsonArray{QString::fromLatin1(requestHeaders.nameAt(i)), QString::fromLatin1(requestHeaders.valueAt(i))});
         }
         const auto payload = QJsonDocument(QJsonObject{
             {QStringLiteral("method"), QString::fromLatin1(method)},
@@ -113,20 +143,19 @@ SecureWebReply::SecureWebReply(QNetworkAccessManager::Operation operation, const
 void SecureWebReply::complete()
 {
     _output += _process->readAllStandardOutput();
+    if (_output.size() > MaxOutput) {
+        fail(ProtocolFailure, QStringLiteral("SecureWeb response exceeds limit"));
+        return;
+    }
     QJsonParseError parseError;
     const auto result = QJsonDocument::fromJson(_output, &parseError);
     const auto object = result.object();
     const auto status = object.value(QStringLiteral("status")).toInt();
-    if (parseError.error != QJsonParseError::NoError || status < 100 || status > 599
+    if (parseError.error != QJsonParseError::NoError || status < 200 || status > 599
         || !object.value(QStringLiteral("body")).isString() || !object.value(QStringLiteral("headers")).isArray()) {
         fail(ProtocolFailure, QStringLiteral("Invalid SecureWeb response")); return;
     }
-    const auto decoded = QByteArray::fromBase64Encoding(object.value(QStringLiteral("body")).toString().toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
-    if (!decoded || decoded.decoded.size() > MaxBody) {
-        fail(ProtocolFailure, QStringLiteral("Invalid SecureWeb response body")); return;
-    }
-    _body = decoded.decoded;
-    setAttribute(QNetworkRequest::HttpStatusCodeAttribute, status);
+    QHttpHeaders headers;
     for (const auto &entry : object.value(QStringLiteral("headers")).toArray()) {
         const auto pair = entry.toArray();
         if (pair.size() != 2 || !pair[0].isString() || !pair[1].isString()) {
@@ -134,23 +163,35 @@ void SecureWebReply::complete()
         }
         const auto name = pair[0].toString().toLatin1();
         const auto value = pair[1].toString().toLatin1();
-        if (name.contains('\r') || name.contains('\n') || value.contains('\r') || value.contains('\n')) {
+        if (!headers.append(name, value)) {
             fail(ProtocolFailure, QStringLiteral("Invalid SecureWeb response header")); return;
         }
-        setRawHeader(name, value);
-        if (name.compare("location", Qt::CaseInsensitive) == 0) {
-            setAttribute(QNetworkRequest::RedirectionTargetAttribute, QUrl(QString::fromLatin1(value)));
+    }
+    auto decoded = QByteArray::fromBase64Encoding(object.value(QStringLiteral("body")).toString().toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
+    if (!decoded || decoded.decoded.size() > MaxBodySize) {
+        fail(ProtocolFailure, QStringLiteral("Invalid SecureWeb response body")); return;
+    }
+    _body = std::move(decoded.decoded);
+    setAttribute(QNetworkRequest::HttpStatusCodeAttribute, status);
+    if (isRedirect(status)) {
+        const auto location = headers.value(QHttpHeaders::WellKnownHeader::Location);
+        if (!location.isEmpty()) {
+            setAttribute(QNetworkRequest::RedirectionTargetAttribute, QUrl::fromEncoded(location.toByteArray()));
         }
     }
+    setHeaders(std::move(headers));
+    setFinished(true);
     if (status >= 400) {
         setError(status == 401 ? AuthenticationRequiredError : status == 403 ? ContentAccessDenied : status == 404 ? ContentNotFoundError : UnknownContentError,
             QStringLiteral("SecureWeb service returned HTTP %1").arg(status));
         Q_EMIT errorOccurred(error());
     }
     Q_EMIT metaDataChanged();
+    if (_uploadSize > 0) {
+        Q_EMIT uploadProgress(_uploadSize, _uploadSize);
+    }
     Q_EMIT downloadProgress(_body.size(), _body.size());
     if (!_body.isEmpty()) { Q_EMIT readyRead(); }
-    setFinished(true);
     Q_EMIT finished();
 }
 
