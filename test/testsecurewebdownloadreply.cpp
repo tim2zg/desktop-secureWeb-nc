@@ -9,6 +9,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
+#include <QTemporaryFile>
 #include <QtTest>
 
 namespace
@@ -51,8 +52,23 @@ int rangeHelper(const QByteArray &scenario)
         return 1;
     }
 
-    if (scenario == "connection-lost" && start > 0) {
-        return 1;
+    if (scenario == "offline" || (scenario == "connection-lost" && start > 0)) {
+        return 75;
+    }
+    if (scenario == "transient" && start > 0) {
+        const auto path = QByteArray::fromBase64(requestHeaders.value("x-test-log").toByteArray());
+        QFile attempts(QString::fromUtf8(path));
+        if (!attempts.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::ExistingOnly)) {
+            return 1;
+        }
+        const bool firstAttempt = attempts.size() == 0;
+        const auto entry = range.toByteArray() + '\n';
+        if (attempts.write(entry) != entry.size() || !attempts.flush()) {
+            return 1;
+        }
+        if (firstAttempt) {
+            return 75;
+        }
     }
     auto bytes = fixtureBytes(start + (scenario == "updated" ? 1 : 0), end - start + 1);
     const auto wrongOffset = scenario == "wrong-range" ? 1 : 0;
@@ -82,6 +98,12 @@ int rangeHelper(const QByteArray &scenario)
         status = 200;
     } else if (scenario == "precondition") {
         status = 412;
+    } else if (scenario == "rate-limited") {
+        status = 429;
+        headers.append(QJsonArray{QStringLiteral("Retry-After"), QStringLiteral("600")});
+    } else if (scenario == "busy") {
+        status = 503;
+        headers.append(QJsonArray{QStringLiteral("Retry-After"), QStringLiteral("1")});
     }
     const auto output = QJsonDocument(QJsonObject{{QStringLiteral("status"), status},
                                                   {QStringLiteral("headers"), headers},
@@ -110,6 +132,69 @@ class TestSecureWebDownloadReply : public QObject
 {
     Q_OBJECT
 private Q_SLOTS:
+    void retriesOnlyTheMissingRange()
+    {
+        QTemporaryFile attempts;
+        QVERIFY(attempts.open());
+        attempts.close();
+        auto request = fixtureRequest(4096, 1024);
+        request.setRawHeader("X-Test-Log", attempts.fileName().toUtf8().toBase64());
+        SecureWebDownloadReply reply(request, 4096, "revision", QStringLiteral("transient"), nullptr, QCoreApplication::applicationFilePath());
+        QSignalSpy done(&reply, &QNetworkReply::finished);
+        QSignalSpy metadata(&reply, &QNetworkReply::metaDataChanged);
+        QSignalSpy progress(&reply, &QNetworkReply::downloadProgress);
+        QVERIFY(done.wait(std::chrono::seconds(15)));
+        QCOMPARE(reply.error(), QNetworkReply::NoError);
+        QCOMPARE(reply.attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt(), 206);
+        QCOMPARE(metadata.size(), 1);
+        QCOMPARE(progress.size(), 1);
+        QCOMPARE(reply.readAll(), fixtureBytes(1024, 3072));
+        QVERIFY(attempts.open());
+        QCOMPARE(attempts.readAll(), "bytes=1024-4095\nbytes=1024-4095\n");
+    }
+
+    void boundsRecoveryAttempts_data()
+    {
+        QTest::addColumn<QString>("scenario");
+        QTest::addColumn<int>("attempts");
+        QTest::addColumn<int>("status");
+        QTest::newRow("transport") << QStringLiteral("offline") << 3 << 0;
+        QTest::newRow("server") << QStringLiteral("busy") << 3 << 503;
+        QTest::newRow("long-delay") << QStringLiteral("rate-limited") << 1 << 429;
+        QTest::newRow("permanent") << QStringLiteral("unauthorized") << 1 << 401;
+        QTest::newRow("stale") << QStringLiteral("precondition") << 1 << 412;
+    }
+
+    void boundsRecoveryAttempts()
+    {
+        QFETCH(QString, scenario);
+        QFETCH(int, attempts);
+        QFETCH(int, status);
+        SecureWebDownloadReply reply(fixtureRequest(128), 128, "revision", scenario, nullptr, QCoreApplication::applicationFilePath());
+        QSignalSpy sent(&reply, &QNetworkReply::requestSent);
+        QSignalSpy done(&reply, &QNetworkReply::finished);
+        QSignalSpy errors(&reply, &QNetworkReply::errorOccurred);
+        QVERIFY(done.wait(std::chrono::seconds(15)));
+        QCOMPARE(sent.size(), attempts);
+        QCOMPARE(done.size(), 1);
+        QCOMPARE(errors.size(), 1);
+        QCOMPARE(reply.attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt(), status);
+        QVERIFY(reply.readAll().isEmpty());
+    }
+
+    void cancellationStopsRecovery()
+    {
+        SecureWebDownloadReply reply(fixtureRequest(128), 128, "revision", QStringLiteral("offline"), nullptr, QCoreApplication::applicationFilePath());
+        QSignalSpy sent(&reply, &QNetworkReply::requestSent);
+        QSignalSpy done(&reply, &QNetworkReply::finished);
+        QVERIFY(sent.wait());
+        QVERIFY(!done.wait(250));
+        reply.abort();
+        QCOMPARE(reply.error(), QNetworkReply::OperationCanceledError);
+        QVERIFY(!sent.wait(1300));
+        QCOMPARE(done.size(), 1);
+    }
+
     void streamsValidatedRanges_data()
     {
         QTest::addColumn<qint64>("offset");

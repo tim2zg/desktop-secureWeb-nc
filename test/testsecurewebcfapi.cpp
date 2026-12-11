@@ -10,6 +10,7 @@
 #include <QCryptographicHash>
 #include <QFile>
 #include <QProcess>
+#include <QTemporaryFile>
 #include <QtTest>
 #include <cstdio>
 
@@ -54,6 +55,7 @@ private Q_SLOTS:
         QTest::addColumn<QByteArray>("digest");
         QTest::newRow("fresh") << u"valid"_s << limit + 123 << original;
         QTest::newRow("aligned") << u"valid"_s << limit + 4096 << aligned;
+        QTest::newRow("auto-retry") << u"transient"_s << limit + 123 << original;
         QTest::newRow("interrupted") << u"connection-lost"_s << limit + 123 << original;
         QTest::newRow("changed") << u"changed"_s << limit + 123 << updated;
     }
@@ -85,6 +87,10 @@ private Q_SLOTS:
         QVERIFY(QFileInfo::exists(helper));
         QList<SecureWebDownloadInfo> downloads;
         qint64 verifiedBytes = 0;
+        int rangeRequests = 0;
+        QTemporaryFile attempts;
+        QVERIFY(attempts.open());
+        attempts.close();
         folder.setServerOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
             if (op != QNetworkAccessManager::GetOperation || getFilePathFromUrl(request.url()) != name) {
                 return nullptr;
@@ -97,7 +103,9 @@ private Q_SLOTS:
             auto fixtureRequest = request;
             fixtureRequest.setRawHeader("Authorization", "Bearer fixture");
             fixtureRequest.setRawHeader("X-Test-Total", QByteArray::number(fileSize));
+            fixtureRequest.setRawHeader("X-Test-Log", attempts.fileName().toUtf8().toBase64());
             auto *reply = new SecureWebDownloadReply(fixtureRequest, info.size, info.etag, scenario, this, helper);
+            connect(reply, &QNetworkReply::requestSent, this, [&] { ++rangeRequests; });
             connect(reply, &QNetworkReply::downloadProgress, this, [&](qint64 received, qint64) {
                 verifiedBytes = received;
             });
@@ -109,7 +117,7 @@ private Q_SLOTS:
         reader.setArguments({u"--hash-placeholder"_s, path});
         QSignalSpy readFinished(&reader, &QProcess::finished);
         QSignalSpy failures(vfs.get(), &Vfs::failureHydrating);
-        if (scenario != u"valid"_s) {
+        if (scenario == u"connection-lost"_s || scenario == u"changed"_s) {
             reader.start();
             QVERIFY(readFinished.wait(std::chrono::seconds(90)));
             QCOMPARE(reader.exitStatus(), QProcess::NormalExit);
@@ -149,6 +157,11 @@ private Q_SLOTS:
         QVERIFY(folder.syncJournal().getFileRecord(name, &record));
         QCOMPARE(record._type, ItemTypeFile);
         QCOMPARE(reader.readAllStandardOutput(), digest);
+        if (scenario == u"transient"_s) {
+            QCOMPARE(rangeRequests, 4);
+            QVERIFY(attempts.open());
+            QCOMPARE(attempts.readAll(), "bytes=16777216-33554431\nbytes=16777216-33554431\nbytes=33554432-33554554\n");
+        }
     }
 };
 
