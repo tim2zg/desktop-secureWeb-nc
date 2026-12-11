@@ -1,43 +1,116 @@
-name: Read Windows packaging error
-on:
+name: Inspect Windows Cloud Files API suite
+'on':
   push:
-    branches: [ci/read-windows-package]
+    branches:
+    - ci/read-windows-package
 permissions:
-  actions: read
+  contents: read
 jobs:
-  package-error:
+  history:
+    name: Read historical Cloud Files API timings
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
     steps:
-      - name: Read and redact the packaging failure
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: python
-        run: |
-          import os, re, subprocess
-          cmd = ["gh", "run", "view", "48794903265", "--log-failed", "--repo", "tim2zg/desktop-secureWeb-nc", "--job", "150017359775"]
-          result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-          if result.returncode:
-              detail = re.sub(r"https?://\S+|[A-Za-z0-9_-]{35,}", "[redacted]", result.stderr.decode(errors="replace")).strip()
-              print("::error title=Log reader::" + detail.replace("%", "%25").replace("\n", " ")[:360])
-              raise SystemExit(result.returncode)
-          raw = result.stdout.decode("utf-8-sig", errors="replace")
-          raw = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", raw)
-          lines = raw.splitlines()
-          markers = re.compile(r"FAIL!|QFATAL|Test #[0-9]+:.*\*\*\*|[0-9]+ - .*\((Failed|Timeout|SEGFAULT)", re.I)
-          count = 0
-          for i, line in enumerate(lines):
-              if not markers.search(line):
-                  continue
-              detail = []
-              for entry in lines[i:i+7]:
-                  msg = re.sub(r"^\S+Z\s+", "", entry.split("\t", 2)[-1]).strip()
-                  if ("FAIL!" not in msg and entry != line and not msg.startswith(("Actual ", "Expected ", "Loc:", "QFATAL", "Compared "))) or re.search(r"(authorization|bearer |token|password|cookie)", msg, re.I):
-                      continue
-                  msg = re.sub(r"https?://\S+|[A-Za-z0-9_-]{36,}", "[redacted]", msg)
-                  detail.append(msg.replace("%", "%25").replace("\r", "")[:300])
-              if detail:
-                  print("::notice title=CTest failure::" + " // ".join(detail))
-                  count += 1
-                  if count == 24:
-                      break
-          print("::notice title=CTest diagnostics::Matched " + str(count) + " failure records.")
+    - name: Compare previous identical suites
+      env:
+        GH_TOKEN: ${{ github.token }}
+      shell: python
+      run: "import json, os, re, subprocess\nrepo = \"tim2zg/desktop-secureWeb-nc\"\ndef api(endpoint):\n    return subprocess.check_output([\"\
+        gh\",\"api\",\"repos/\"+repo+\"/\"+endpoint])\nfor rid in (48794903265,48787295179,48664656983,48659416560,48641364881):\n\
+        \    jobs = json.loads(api(f\"actions/runs/{rid}/attempts/1/jobs\"))[\"jobs\"]\n    for job in jobs:\n      \
+        \  if \"Windows Build and Test\" not in job[\"name\"]: continue\n        jid = job[\"id\"]\n        try:\n  \
+        \          logs = api(f\"actions/jobs/{jid}/logs\").decode(\"utf-8-sig\",errors=\"replace\")\n        except\
+        \ subprocess.CalledProcessError:\n            logs = subprocess.check_output([\"gh\",\"run\",\"view\",str(rid),\"\
+        -R\",repo,\"--job\",str(jid),\"--log\"]).decode(errors=\"replace\")\n        summary = re.findall(r\"Test\\s+#?\\\
+        d+:\\s+SyncCfApiTest\\s+\\.+\\s*\\**(Passed|Failed|Timeout|Exception)[^\\r\\n]*?([0-9.]+) sec\",logs)\n     \
+        \   lines = [s for s in logs.splitlines() if \"SyncCfApiTest\" in s and re.search(r\"\\bsec\\b\",s)]\n      \
+        \  details = [re.sub(r\".*?(Test\\s+#?\\d+:)\",r\"\\1\",s)[:180].replace(\"%\",\"%25\") for s in lines[:3]]\n\
+        \        print(f\"::notice title=Cloud Files history {rid} job {jid}::job {job['conclusion']}, suite {summary}\
+        \ / {' / '.join(details)}\",flush=True)\n"
+  cfapi:
+    name: Repeated native Cloud Files API tests
+    runs-on: windows-2022
+    env:
+      CRAFT_TARGET: windows-msvc2022_64-cl
+      CRAFT_MASTER_LOCATION: ${{ github.workspace }}\CraftMaster
+      CRAFT_MASTER_CONFIG: ${{ github.workspace }}\craftmaster.ini
+      PYTHON_VERSION: '3.12'
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 1
+        persist-credentials: false
+        ref: 05c061cedec79186355e28e23d7d0e46f94a86df
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    - name: Resolve Craft dependency revisions
+      id: craft-revisions
+      shell: pwsh
+      run: "function configValue($key) {\n    $escapedKey = [regex]::Escape($key)\n    $matches = @(Select-String -Path\
+        \ \"${{ env.CRAFT_MASTER_CONFIG }}\" -Pattern \"^\\s*$escapedKey\\s*=\\s*(.+?)\\s*$\")\n    if($matches.Count\
+        \ -ne 1) {\n        throw \"Expected exactly one $key value in craftmaster.ini.\"\n    }\n    return $matches[0].Matches[0].Groups[1].Value.Trim()\n\
+        }\n\n$craftRevision = configValue \"CraftRevision\"\n$kdeBlueprintRef = configValue \"craft/craft-blueprints-kde.revision\"\
+        \n$nextcloudBlueprintRef = configValue \"craft/craft-blueprints-nextcloud.revision\"\n\nfunction remoteRevision($repository,\
+        \ $ref) {\n    $revision = git ls-remote $repository $ref\n    if($LASTEXITCODE -ne 0 -or !$revision) {\n   \
+        \     throw \"Could not resolve $ref from $repository.\"\n    }\n    return ($revision -split '\\s+')[0]\n}\n\
+        \n$kdeBlueprintRevision = remoteRevision \"https://github.com/nextcloud/craft-blueprints-kde.git\" \"refs/heads/$kdeBlueprintRef\"\
+        \n$nextcloudBlueprintRevision = remoteRevision \"https://github.com/nextcloud/craft-blueprints-nextcloud.git\"\
+        \ \"refs/heads/$nextcloudBlueprintRef\"\n@(\n    \"kde_ref=$kdeBlueprintRef\"\n    \"nextcloud_ref=$nextcloudBlueprintRef\"\
+        \n    \"key=$craftRevision-$kdeBlueprintRevision-$nextcloudBlueprintRevision\"\n) | Out-File -FilePath $env:GITHUB_OUTPUT\
+        \ -Encoding utf8 -Append\n"
+    - name: Restore Craft dependencies
+      id: craft-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: '${{ env.CRAFT_MASTER_LOCATION }}
+
+          ${{ env.CRAFT_MASTER_CONFIG }}
+
+          ${{ github.workspace }}\craft-clone
+
+          ${{ github.workspace }}\${{ env.CRAFT_TARGET }}
+
+          '
+        key: ${{ runner.os }}-craft-v1-${{ env.CRAFT_TARGET }}-python-${{ env.PYTHON_VERSION }}-${{ steps.craft-revisions.outputs.key
+          }}
+        fail-on-cache-miss: true
+    - name: Setup PATH
+      shell: pwsh
+      run: 'echo "${{ github.workspace }}\${{ env.CRAFT_TARGET }}\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding
+        utf8 -Append
+
+        '
+    - name: Compile
+      shell: pwsh
+      run: "function craft() {\n    python \"${{ env.CRAFT_MASTER_LOCATION }}\\CraftMaster.py\" --config \"${{ env.CRAFT_MASTER_CONFIG\
+        \ }}\" --target ${{ env.CRAFT_TARGET }} -c $args\n    if($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}\n}\n\ncraft\
+        \ --src-dir ${{ github.workspace }} nextcloud-client\n"
+    - name: Repeat SyncCfApiTest with Qt output files
+      shell: python
+      run: "import json, os, re, subprocess\nimport xml.etree.ElementTree as ET\nfrom pathlib import Path\nbuild = Path(os.environ[\"\
+        GITHUB_WORKSPACE\"], os.environ[\"CRAFT_TARGET\"], \"build/nextcloud-client/work/build\")\nreview = subprocess.run([\"\
+        ctest\", \"--show-only=json-v1\", \"-R\", \"^SyncCfApiTest$\"], cwd=build, capture_output=True, check=True)\n\
+        metadata = json.loads(review.stdout)[\"tests\"]\nassert len(metadata) == 1\ntest = metadata[0]\nprops = {p[\"\
+        name\"]:p[\"value\"] for p in test[\"properties\"]}\nwork = props.get(\"WORKING_DIRECTORY\", str(build))\ndef\
+        \ note(title, message):\n    message = re.sub(r\"https?://[^\\s]+|[A-Za-z0-9_-]{35,}\", \"[redacted]\", message)\n\
+        \    message = re.sub(r\"(?i)(?:bearer|password|cookie|authorization)\\s*[:=]?\\s*[^\\s]+\", \"[redacted]\",\
+        \ message)\n    message = message.replace(\"%\",\"%25\").replace(\"\\r\",\"\").replace(\"\\n\",\" / \")\n   \
+        \ print(f\"::notice title={title}::{message[:3200]}\", flush=True)\nruns = []\nfor attempt in range(1,4):\n \
+        \   prefix = Path(os.environ[\"RUNNER_TEMP\"], f\"cfapi-{attempt}\")\n    try:\n        p = subprocess.run([*test[\"\
+        command\"], \"-o\", str(prefix)+\".xml,xml\", \"-o\", str(prefix)+\".txt,txt\", \"-v1\"], cwd=work, timeout=300,\
+        \ stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n        code = p.returncode\n    except subprocess.TimeoutExpired:\n\
+        \        code = 124\n    runs.append(code)\n    try:\n        report = ET.parse(str(prefix)+\".xml\").getroot()\n\
+        \    except (ET.ParseError, FileNotFoundError):\n        report = None\n    stats = {}\n    faults = []\n   \
+        \ if report is not None:\n        for func in report.findall(\"TestFunction\"):\n            for event in func.findall(\"\
+        Incident\"):\n                typ = event.get(\"type\")\n                stats[typ] = stats.get(typ,0)+1\n  \
+        \              if typ in {\"fail\",\"xpass\",\"bfail\"}:\n                    message = (event.findtext(\"Description\"\
+        ) or \"\")[:650]\n                    faults.append(f\"{func.get('name')}({event.findtext('DataTag') or ''})\
+        \ {typ} {Path(event.get('file') or '').name}:{event.get('line')} {message}\")\n    else:\n        txt = Path(str(prefix)+\"\
+        .txt\")\n        if txt.is_file():\n            texts = txt.read_text(encoding=\"utf-8-sig\",errors=\"replace\"\
+        ).splitlines()\n            marks = [s for s in texts if re.match(r\"INFO\\s*: .*entering|FAIL!|QFATAL|^\\s*Loc:\"\
+        ,s)]\n            faults.append(\"Last case before missing XML: \"+\" / \".join(marks[-4:]))\n    note(\"Cloud\
+        \ Files API repetition \"+str(attempt),f\"exit {code}, incidents {stats}, failures {' | '.join(faults[:5])}\"\
+        )\nif any(runs):\n    raise SystemExit(1)\n"
+    timeout-minutes: 55
