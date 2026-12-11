@@ -1,0 +1,773 @@
+diff --git a/src/libsync/propagatedownload.h b/src/libsync/propagatedownload.h
+index 758ce5852..f96f9f5be 100644
+--- a/src/libsync/propagatedownload.h
++++ b/src/libsync/propagatedownload.h
+@@ -115,9 +115,9 @@ public:
+ 
+     [[nodiscard]] qint64 decompressionThresholdBase() const { return _decompressionThresholdBase; }
+     void setDecompressionThresholdBase(qint64 decompressionThresholdBase) { _decompressionThresholdBase = decompressionThresholdBase; }
+-    void setSecureWebDownloadInfo(qint64 size, const QByteArray &etag)
++    void setSecureWebDownloadInfo(qint64 size, const QByteArray &etag, const QByteArray &fileId = {}, const QWeakPointer<SecureWebDownloadPrefix> &prefix = {})
+     {
+-        _secureWebDownloadInfo = {size, etag};
++        _secureWebDownloadInfo = {size, etag, fileId, prefix};
+     }
+ 
+ protected:
+diff --git a/src/libsync/securewebdownloadreply.cpp b/src/libsync/securewebdownloadreply.cpp
+index b1d0abbfa..dd982f6de 100644
+--- a/src/libsync/securewebdownloadreply.cpp
++++ b/src/libsync/securewebdownloadreply.cpp
+@@ -84,6 +84,20 @@ void SecureWebDownloadReply::start()
+         }
+     }
+     _offset = _start;
++    _requestedOffset = _start;
++    const auto info = request().attribute(SecureWebDownloadInfo::RequestAttribute).value<SecureWebDownloadInfo>();
++    if (ranges.isEmpty() && !info.fileId.isEmpty()) {
++        if (const auto prefix = info.prefix.toStrongRef()) {
++            prefix->select(url(), info.fileId, _etag, _size);
++            _prefix = prefix;
++            const auto saved = prefix->size();
++            if (saved >= 0 && saved < _size && saved % MaxChunkSize == 0) {
++                _requestedOffset = saved;
++            } else {
++                prefix->clear();
++            }
++        }
++    }
+     requestChunk();
+ }
+ 
+@@ -92,9 +106,9 @@ void SecureWebDownloadReply::requestChunk()
+     if (isFinished()) {
+         return;
+     }
+-    const auto length = qMin(MaxChunkSize, _size - _offset);
++    const auto length = qMin(MaxChunkSize, _size - _requestedOffset);
+     QNetworkRequest chunkRequest(request());
+-    chunkRequest.setRawHeader("Range", "bytes=" + QByteArray::number(_offset) + '-' + QByteArray::number(_offset + length - 1));
++    chunkRequest.setRawHeader("Range", "bytes=" + QByteArray::number(_requestedOffset) + '-' + QByteArray::number(_requestedOffset + length - 1));
+     chunkRequest.setRawHeader("If-Match", _etag);
+     chunkRequest.setRawHeader("If-Range", {});
+     chunkRequest.setRawHeader("Accept-Encoding", "identity");
+@@ -103,15 +117,17 @@ void SecureWebDownloadReply::requestChunk()
+     connect(_chunk, &QNetworkReply::finished, this, &SecureWebDownloadReply::chunkFinished);
+ }
+ 
++bool SecureWebDownloadReply::isTemporaryFailure() const
++{
++    const auto status = _chunk->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
++    return status == 408 || status == 429 || status == 502 || status == 503 || status == 504 || _chunk->error() == TemporaryNetworkFailureError
++        || _chunk->error() == TimeoutError;
++}
++
+ bool SecureWebDownloadReply::scheduleRetry()
+ {
+     constexpr int maxRetries = 2;
+-    if (_retries >= maxRetries) {
+-        return false;
+-    }
+-    const int status = _chunk->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+-    const bool unavailable = status == 408 || status == 429 || status == 502 || status == 503 || status == 504;
+-    if (!unavailable && _chunk->error() != TemporaryNetworkFailureError && _chunk->error() != TimeoutError) {
++    if (_retries >= maxRetries || !isTemporaryFailure()) {
+         return false;
+     }
+ 
+@@ -139,11 +155,15 @@ bool SecureWebDownloadReply::scheduleRetry()
+ void SecureWebDownloadReply::chunkFinished()
+ {
+     const auto status = _chunk->attribute(QNetworkRequest::HttpStatusCodeAttribute);
+-    const bool first = _offset == _start;
++    const bool first = !_headersSent;
+     if (_chunk->error() != NoError) {
+         if (scheduleRetry()) {
+             return;
+         }
++        if (isTemporaryFailure()) {
++            // The provider keeps this prefix for the next open.
++            _prefix.clear();
++        }
+         const auto error = _chunk->error();
+         const auto message = _chunk->errorString();
+         setAttribute(QNetworkRequest::HttpStatusCodeAttribute, status);
+@@ -166,14 +186,14 @@ void SecureWebDownloadReply::chunkFinished()
+         return;
+     }
+ 
+-    const auto length = qMin(MaxChunkSize, _size - _offset);
++    const auto length = qMin(MaxChunkSize, _size - _requestedOffset);
+     auto headers = _chunk->headers();
+     const auto ranges = headers.values(QHttpHeaders::WellKnownHeader::ContentRange);
+     const auto tags = headers.values(QHttpHeaders::WellKnownHeader::ETag);
+     const auto lengths = headers.values(QHttpHeaders::WellKnownHeader::ContentLength);
+     const auto encoding = headers.value(QHttpHeaders::WellKnownHeader::ContentEncoding);
+-    if (status.toInt() != 206 || ranges.size() != 1 || ranges.front() != contentRange(_offset, _offset + length - 1, _size) || tags.size() != 1
+-        || lengths.size() > 1 || (!lengths.isEmpty() && lengths.front() != QByteArray::number(length))
++    if (status.toInt() != 206 || ranges.size() != 1 || ranges.front() != contentRange(_requestedOffset, _requestedOffset + length - 1, _size)
++        || tags.size() != 1 || lengths.size() > 1 || (!lengths.isEmpty() && lengths.front() != QByteArray::number(length))
+         || (!encoding.isEmpty() && encoding.compare("identity", Qt::CaseInsensitive) != 0) || _chunk->bytesAvailable() != length) {
+         fail(ProtocolFailure, tr("The SecureWeb download no longer matches the expected file or byte range."));
+         return;
+@@ -187,8 +207,6 @@ void SecureWebDownloadReply::chunkFinished()
+     }
+ 
+     _retries = 0;
+-    _chunkReady = true;
+-    _offset += length;
+     if (first) {
+         // Present a single logical response to the sync engine. Keep the
+         // validated HTTP ETag, including when an OC-ETag is also present.
+@@ -203,17 +221,53 @@ void SecureWebDownloadReply::chunkFinished()
+         }
+         setHeaders(std::move(headers));
+         setAttribute(QNetworkRequest::HttpStatusCodeAttribute, resumed ? 206 : 200);
++        _headersSent = true;
+         Q_EMIT metaDataChanged();
+     }
++    deliverRange();
++}
++
++void SecureWebDownloadReply::deliverRange()
++{
+     if (isFinished()) {
+         return;
+     }
++    // First validate the missing range with the server. Keep it private
++    // until the reader has consumed the authenticated local prefix.
++    const auto prefix = _prefix.toStrongRef();
++    if (_offset < _requestedOffset) {
++        const auto data = prefix ? prefix->readRange(_offset) : QByteArray{};
++        if (data.size() != MaxChunkSize) {
++            // A lost or damaged checkpoint must never create a hole.
++            if (prefix) {
++                prefix->clear();
++            }
++            _prefix.clear();
++            discardChunk();
++            _requestedOffset = _offset;
++            requestChunk();
++            return;
++        }
++        _replay.setData(data);
++        _replay.open(QIODevice::ReadOnly);
++        _offset += data.size();
++    } else {
++        const auto length = _chunk->bytesAvailable();
++        if (prefix && _offset + length < _size) {
++            prefix->appendRange(_offset, _chunk->responseBody());
++        }
++        _chunkReady = true;
++        _offset += length;
++    }
+     Q_EMIT downloadProgress(_offset - _start, _size - _start);
+     if (isFinished()) {
+         return;
+     }
+     Q_EMIT readyRead();
+     if (!isFinished() && _offset == _size) {
++        if (prefix) {
++            prefix->clear();
++        }
+         setFinished(true);
+         Q_EMIT finished();
+     }
+@@ -221,11 +275,20 @@ void SecureWebDownloadReply::chunkFinished()
+ 
+ qint64 SecureWebDownloadReply::bytesAvailable() const
+ {
+-    return (_chunkReady ? _chunk->bytesAvailable() : 0) + QNetworkReply::bytesAvailable();
++    return (_chunkReady ? _chunk->bytesAvailable() : _replay.bytesAvailable()) + QNetworkReply::bytesAvailable();
+ }
+ 
+ qint64 SecureWebDownloadReply::readData(char *data, qint64 maxSize)
+ {
++    if (_replay.isOpen()) {
++        const auto count = _replay.read(data, maxSize);
++        if (_replay.atEnd()) {
++            _replay.close();
++            _replay.setData({});
++            QTimer::singleShot(0, this, &SecureWebDownloadReply::deliverRange);
++        }
++        return count;
++    }
+     if (!_chunkReady) {
+         return isFinished() ? -1 : 0;
+     }
+@@ -235,6 +298,7 @@ qint64 SecureWebDownloadReply::readData(char *data, qint64 maxSize)
+         // Start a new request only when the reader has consumed the current
+         // range, including when the reader is throttled by the sync engine.
+         if (_offset < _size) {
++            _requestedOffset = _offset;
+             QTimer::singleShot(0, this, &SecureWebDownloadReply::requestChunk);
+         }
+     }
+@@ -259,6 +323,11 @@ void SecureWebDownloadReply::fail(NetworkError error, const QString &message)
+         return;
+     }
+     setFinished(true);
++    if (const auto prefix = _prefix.toStrongRef()) {
++        prefix->clear();
++    }
++    _replay.close();
++    _replay.setData({});
+     discardChunk();
+     setError(error, message);
+     Q_EMIT errorOccurred(error);
+diff --git a/src/libsync/securewebdownloadreply.h b/src/libsync/securewebdownloadreply.h
+index e28a11a1b..f1033495d 100644
+--- a/src/libsync/securewebdownloadreply.h
++++ b/src/libsync/securewebdownloadreply.h
+@@ -6,9 +6,40 @@
+ 
+ #include "securewebreply.h"
+ 
++#include <QBuffer>
++#include <QWeakPointer>
++
+ namespace OCC
+ {
+ 
++/** Storage owned by a virtual file provider for complete, validated ranges. */
++class SecureWebDownloadPrefix
++{
++public:
++    virtual ~SecureWebDownloadPrefix() = default;
++    [[nodiscard]] virtual qint64 size() const = 0;
++    [[nodiscard]] virtual QByteArray readRange(qint64 offset) = 0;
++    virtual void appendRange(qint64 offset, const QByteArray &data) = 0;
++    virtual void clear() = 0;
++
++    void select(const QUrl &url, const QByteArray &fileId, const QByteArray &etag, qint64 size)
++    {
++        if (_url != url || _fileId != fileId || _etag != etag || _size != size) {
++            clear();
++            _url = url;
++            _fileId = fileId;
++            _etag = etag;
++            _size = size;
++        }
++    }
++
++private:
++    QUrl _url;
++    QByteArray _fileId;
++    QByteArray _etag;
++    qint64 _size = -1;
++};
++
+ struct SecureWebDownloadInfo {
+     static constexpr auto RequestAttribute = static_cast<QNetworkRequest::Attribute>(QNetworkRequest::User + 2);
+ 
+@@ -19,6 +50,8 @@ struct SecureWebDownloadInfo {
+ 
+     qint64 size = -1;
+     QByteArray etag;
++    QByteArray fileId;
++    QWeakPointer<SecureWebDownloadPrefix> prefix;
+ };
+ 
+ /** Exposes a series of validated SecureWeb range responses as one download. */
+@@ -48,6 +81,8 @@ protected:
+ private:
+     void start();
+     void requestChunk();
++    void deliverRange();
++    [[nodiscard]] bool isTemporaryFailure() const;
+     [[nodiscard]] bool scheduleRetry();
+     void chunkFinished();
+     void discardChunk();
+@@ -59,6 +94,10 @@ private:
+     const QString _program;
+     qint64 _start = 0;
+     qint64 _offset = 0;
++    qint64 _requestedOffset = 0;
++    QWeakPointer<SecureWebDownloadPrefix> _prefix;
++    QBuffer _replay;
++    bool _headersSent = false;
+     int _retries = 0;
+     SecureWebReply *_chunk = nullptr;
+     bool _chunkReady = false;
+diff --git a/src/libsync/securewebreply.h b/src/libsync/securewebreply.h
+index 5cde5ee41..223870995 100644
+--- a/src/libsync/securewebreply.h
++++ b/src/libsync/securewebreply.h
+@@ -20,6 +20,10 @@ public:
+         const QString &profile, QObject *parent, const QString &program = {});
+     /** @brief Returns the profile selected when the network layer first starts. */
+     static QString profilePath();
++    [[nodiscard]] const QByteArray &responseBody() const
++    {
++        return _body;
++    }
+     void abort() override;
+     qint64 bytesAvailable() const override;
+     bool isSequential() const override { return true; }
+diff --git a/src/libsync/vfs/cfapi/CMakeLists.txt b/src/libsync/vfs/cfapi/CMakeLists.txt
+index b367914ca..579a75615 100644
+--- a/src/libsync/vfs/cfapi/CMakeLists.txt
++++ b/src/libsync/vfs/cfapi/CMakeLists.txt
+@@ -8,6 +8,8 @@ if (WIN32)
+         cfapiwrapper.cpp
+         hydrationjob.h
+         hydrationjob.cpp
++        hydrationprefix.h
++        hydrationprefix.cpp
+         vfs_cfapi.h
+         vfs_cfapi.cpp
+     )
+diff --git a/src/libsync/vfs/cfapi/hydrationjob.cpp b/src/libsync/vfs/cfapi/hydrationjob.cpp
+index 8a22cea2c..44a6b98fe 100644
+--- a/src/libsync/vfs/cfapi/hydrationjob.cpp
++++ b/src/libsync/vfs/cfapi/hydrationjob.cpp
+@@ -113,6 +113,11 @@ void OCC::HydrationJob::setFileMetadata(const SyncJournalFileRecord &record)
+     _fileId = record._fileId;
+ }
+ 
++void OCC::HydrationJob::setDownloadPrefix(const QWeakPointer<SecureWebDownloadPrefix> &prefix)
++{
++    _prefix = prefix;
++}
++
+ bool OCC::HydrationJob::matchesPlaceholder(const SyncJournalFileRecord &record) const
+ {
+     return record.isValid() && record.isVirtualFile() && record._fileId == _fileId && record._etag == _etag && record._fileSize == _fileTotalSize;
+@@ -345,7 +350,7 @@ void OCC::HydrationJob::handleNewConnection()
+     qCInfo(lcHydration) << "Got new connection starting GETFileJob" << _requestId << _folderPath;
+     _job = new GETFileJob(_account, Utility::trailingSlashPath(_remoteSyncRootPath) + _folderPath, _transferDataSocket, {}, {}, 0, this);
+     if (usesSecureWebRanges()) {
+-        _job->setSecureWebDownloadInfo(_fileTotalSize, _etag);
++        _job->setSecureWebDownloadInfo(_fileTotalSize, _etag, _fileId, _prefix);
+         _job->setExpectedContentLength(_fileTotalSize);
+         _job->setPendingWriteLimit(SecureWebDownloadReply::MaxChunkSize);
+     }
+diff --git a/src/libsync/vfs/cfapi/hydrationjob.h b/src/libsync/vfs/cfapi/hydrationjob.h
+index 695bd97e8..76cf82502 100644
+--- a/src/libsync/vfs/cfapi/hydrationjob.h
++++ b/src/libsync/vfs/cfapi/hydrationjob.h
+@@ -14,6 +14,7 @@ class QLocalSocket;
+ namespace OCC {
+ class EncryptedFolderMetadataHandler;
+ class GETFileJob;
++class SecureWebDownloadPrefix;
+ class SyncJournalDb;
+ class SyncJournalFileRecord;
+ class VfsCfApi;
+@@ -62,6 +63,7 @@ public:
+     void setE2eMangledName(const QString &e2eMangledName);
+ 
+     void setFileMetadata(const SyncJournalFileRecord &record);
++    void setDownloadPrefix(const QWeakPointer<SecureWebDownloadPrefix> &prefix);
+     [[nodiscard]] bool usesSecureWebRanges() const;
+ 
+     Status status() const;
+@@ -105,6 +107,7 @@ private:
+     qint64 _fileTotalSize = -1;
+     QByteArray _etag;
+     QByteArray _fileId;
++    QWeakPointer<SecureWebDownloadPrefix> _prefix;
+ 
+     QLocalServer *_transferDataServer = nullptr;
+     QLocalSocket *_transferDataSocket = nullptr;
+diff --git a/src/libsync/vfs/cfapi/hydrationprefix.cpp b/src/libsync/vfs/cfapi/hydrationprefix.cpp
+new file mode 100644
+index 000000000..a9d9c4506
+--- /dev/null
++++ b/src/libsync/vfs/cfapi/hydrationprefix.cpp
+@@ -0,0 +1,135 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "hydrationprefix.h"
++
++#include "clientsideencryption.h"
++#include "common/constants.h"
++
++#include <QDir>
++#include <QStorageInfo>
++#include <QUuid>
++#include <QtEndian>
++
++#include <fcntl.h>
++#include <io.h>
++#include <openssl/crypto.h>
++#include <openssl/rand.h>
++#include <share.h>
++#include <sys/stat.h>
++
++namespace OCC
++{
++namespace
++{
++constexpr auto rangeSize = SecureWebDownloadReply::MaxChunkSize;
++constexpr qint64 maxPrefixSize = 1024LL * 1024 * 1024;
++constexpr qint64 freeSpaceReserve = 512LL * 1024 * 1024;
++constexpr int keySize = 16; // EncryptionHelper uses AES-128-GCM.
++constexpr int ivSize = 12;
++}
++
++HydrationPrefix::~HydrationPrefix()
++{
++    clear();
++}
++
++bool HydrationPrefix::openTemporaryFile()
++{
++    // Exclusive creation and OS delete-on-close also cover a client crash.
++    const auto path = QDir::temp().filePath(QUuid::createUuid().toString(QUuid::Id128)).toStdWString();
++    constexpr auto flags = _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY | _O_TEMPORARY | _O_NOINHERIT;
++    auto fd = -1;
++    if (_wsopen_s(&fd, path.c_str(), flags, _SH_DENYRW, _S_IREAD | _S_IWRITE) != 0) {
++        return false;
++    }
++    if (!_file.open(fd, QIODevice::ReadWrite, QFile::AutoCloseHandle)) {
++        _close(fd);
++        return false;
++    }
++    return true;
++}
++
++void HydrationPrefix::reserveDestinationSpace(const QString &folder, qint64 fileSize)
++{
++    const QStorageInfo temporaryVolume(QDir::tempPath());
++    const QStorageInfo destination(folder);
++    _destinationBytes = !destination.isValid() || temporaryVolume == destination ? fileSize : 0;
++    // A cache left from an earlier attempt must not crowd out the file itself.
++    if (temporaryVolume.bytesAvailable() - freeSpaceReserve < _destinationBytes) {
++        clear();
++    }
++}
++
++qint64 HydrationPrefix::size() const
++{
++    return _tags.size() * rangeSize;
++}
++
++QByteArray HydrationPrefix::rangeIv(qint64 offset)
++{
++    QByteArray iv(ivSize, '\0');
++    qToBigEndian<quint64>(offset / rangeSize, iv.end() - sizeof(quint64));
++    return iv;
++}
++
++void HydrationPrefix::appendRange(qint64 offset, const QByteArray &data)
++{
++    if (_appendDisabled || offset != size() || data.size() != rangeSize || offset > maxPrefixSize - rangeSize) {
++        return;
++    }
++    if (!_file.isOpen()) {
++        _key.resize(keySize);
++        if (RAND_bytes(reinterpret_cast<unsigned char *>(_key.data()), keySize) != 1 || !openTemporaryFile()) {
++            clear();
++            return;
++        }
++    }
++    if (QStorageInfo(QDir::tempPath()).bytesAvailable() - freeSpaceReserve - rangeSize < _destinationBytes || !_file.seek(offset)) {
++        return;
++    }
++
++    QByteArray encrypted;
++    encrypted.reserve(rangeSize + Constants::e2EeTagSize);
++    QByteArray tag;
++    if (!EncryptionHelper::dataEncryption(_key, rangeIv(offset), data, encrypted, tag) || encrypted.size() != rangeSize + Constants::e2EeTagSize
++        || tag.size() != Constants::e2EeTagSize || _file.write(encrypted.constData(), rangeSize) != rangeSize || !_file.flush()) {
++        // A failed write may already have used this IV. Preserve the existing
++        // prefix for reads and never encrypt this offset again with this key.
++        _appendDisabled = true;
++        return;
++    }
++    _tags.append(tag);
++}
++
++QByteArray HydrationPrefix::readRange(qint64 offset)
++{
++    if (offset < 0 || offset >= size() || offset % rangeSize != 0) {
++        return {};
++    }
++    auto encrypted = _file.seek(offset) ? _file.read(rangeSize) : QByteArray{};
++    if (encrypted.size() != rangeSize) {
++        clear();
++        return {};
++    }
++    encrypted.append(_tags.at(offset / rangeSize));
++    QByteArray plaintext;
++    plaintext.reserve(rangeSize);
++    if (!EncryptionHelper::dataDecryption(_key, rangeIv(offset), encrypted, plaintext) || plaintext.size() != rangeSize) {
++        clear();
++        return {};
++    }
++    return plaintext;
++}
++
++void HydrationPrefix::clear()
++{
++    OPENSSL_cleanse(_key.data(), _key.size());
++    _key.clear();
++    _tags.clear();
++    _appendDisabled = false;
++    _file.close();
++}
++
++}
+diff --git a/src/libsync/vfs/cfapi/hydrationprefix.h b/src/libsync/vfs/cfapi/hydrationprefix.h
+new file mode 100644
+index 000000000..e2ef727d9
+--- /dev/null
++++ b/src/libsync/vfs/cfapi/hydrationprefix.h
+@@ -0,0 +1,38 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#pragma once
++
++#include "securewebdownloadreply.h"
++
++#include <QFile>
++#include <QList>
++
++namespace OCC
++{
++
++/** Stores verified full ranges as temporary ciphertext. The key and tags live only in memory. */
++class HydrationPrefix final : public SecureWebDownloadPrefix
++{
++public:
++    ~HydrationPrefix() override;
++
++    void reserveDestinationSpace(const QString &folder, qint64 fileSize);
++    [[nodiscard]] qint64 size() const override;
++    [[nodiscard]] QByteArray readRange(qint64 offset) override;
++    void appendRange(qint64 offset, const QByteArray &data) override;
++    void clear() override;
++
++private:
++    [[nodiscard]] bool openTemporaryFile();
++    [[nodiscard]] static QByteArray rangeIv(qint64 offset);
++
++    QFile _file;
++    qint64 _destinationBytes = 0;
++    QByteArray _key;
++    QList<QByteArray> _tags;
++    bool _appendDisabled = false;
++};
++
++}
+diff --git a/src/libsync/vfs/cfapi/vfs_cfapi.cpp b/src/libsync/vfs/cfapi/vfs_cfapi.cpp
+index 0e06e06de..6118144d9 100644
+--- a/src/libsync/vfs/cfapi/vfs_cfapi.cpp
++++ b/src/libsync/vfs/cfapi/vfs_cfapi.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include <QDir>
+ #include <QFile>
++#include <QTimer>
+ 
+ #include "cfapiwrapper.h"
+ #include "common/filesystembase.h"
+@@ -14,6 +15,7 @@
+ #include "config.h"
+ #include "filesystem.h"
+ #include "hydrationjob.h"
++#include "hydrationprefix.h"
+ #include "syncfileitem.h"
+ 
+ #include <cfapi.h>
+@@ -102,6 +104,9 @@ class VfsCfApiPrivate
+ {
+ public:
+     QList<HydrationJob *> hydrationJobs;
++    QSharedPointer<HydrationPrefix> prefix;
++    HydrationJob *prefixOwner = nullptr;
++    QTimer *prefixExpiry = nullptr;
+     CF_CONNECTION_KEY connectionKey = {};
+ };
+ 
+@@ -109,6 +114,11 @@ VfsCfApi::VfsCfApi(QObject *parent)
+     : Vfs(parent)
+     , d(new VfsCfApiPrivate)
+ {
++    d->prefixExpiry = new QTimer(this);
++    d->prefixExpiry->setSingleShot(true);
++    connect(d->prefixExpiry, &QTimer::timeout, this, [this] {
++        d->prefix.reset();
++    });
+ }
+ 
+ VfsCfApi::~VfsCfApi() = default;
+@@ -151,6 +161,9 @@ void VfsCfApi::startImpl(const VfsSetupParams &params)
+ 
+ void VfsCfApi::stop()
+ {
++    d->prefixExpiry->stop();
++    d->prefix.reset();
++    d->prefixOwner = nullptr;
+     if (d->connectionKey.Internal != 0) {
+         const auto result = cfapi::disconnectSyncRoot(std::move(d->connectionKey));
+         if (!result) {
+@@ -531,6 +544,17 @@ void VfsCfApi::scheduleHydrationJob(const QString &requestId, const QString &fol
+         Q_EMIT hydrationRequestFailed(requestId);
+         return;
+     }
++    // Keep one bounded checkpoint per sync root. Concurrent reads can
++    // still hydrate other files without competing for the same storage.
++    if (job->usesSecureWebRanges() && !record._fileId.isEmpty() && !d->prefixOwner) {
++        d->prefixExpiry->stop();
++        if (!d->prefix) {
++            d->prefix = QSharedPointer<HydrationPrefix>::create();
++        }
++        d->prefix->reserveDestinationSpace(params().filesystemPath, record._fileSize);
++        d->prefixOwner = job;
++        job->setDownloadPrefix(d->prefix.toWeakRef());
++    }
+     if (d->hydrationJobs.isEmpty()) {
+         Q_EMIT beginHydrating();
+     }
+@@ -558,6 +582,14 @@ int VfsCfApi::finalizeHydrationJob(const QString &requestId, bool dataTransferSu
+     // If found, finalize it
+     if (hydrationJob) {
+         hydrationJob->finalize(this, dataTransferSucceeded);
++        if (d->prefixOwner == hydrationJob) {
++            d->prefixOwner = nullptr;
++            if (hydrationJob->status() == HydrationJob::Error && d->prefix->size() > 0) {
++                d->prefixExpiry->start(std::chrono::minutes(15));
++            } else {
++                d->prefix.reset();
++            }
++        }
+         d->hydrationJobs.removeAll(hydrationJob);
+         hydrationJob->deleteLater();
+         if (d->hydrationJobs.isEmpty()) {
+diff --git a/test/testsecurewebcfapi.cpp b/test/testsecurewebcfapi.cpp
+index 491406456..a796b6649 100644
+--- a/test/testsecurewebcfapi.cpp
++++ b/test/testsecurewebcfapi.cpp
+@@ -60,11 +60,9 @@ private Q_SLOTS:
+         QTest::addColumn<QByteArray>("digest");
+         QTest::addColumn<QByteArray>("expectedRanges");
+         QTest::newRow("fresh") << QStringList{u"valid"_s} << limit + 123 << original << full;
+-        QTest::newRow("aligned") << QStringList{u"valid"_s} << limit + 4096 << aligned
+-                                 << QByteArray(first + second + "bytes=33554432-33558527\n");
++        QTest::newRow("aligned") << QStringList{u"valid"_s} << limit + 4096 << aligned << QByteArray(first + second + "bytes=33554432-33558527\n");
+         QTest::newRow("auto-retry") << QStringList{u"transient"_s} << limit + 123 << original << QByteArray(second + second + tail);
+-        QTest::newRow("interrupted") << QStringList{u"connection-lost"_s, u"valid"_s} << limit + 123 << original
+-                                     << QByteArray(outage + second + tail);
++        QTest::newRow("interrupted") << QStringList{u"connection-lost"_s, u"valid"_s} << limit + 123 << original << QByteArray(outage + second + tail);
+         QTest::newRow("interrupted-again") << QStringList{u"connection-lost"_s, u"tail-lost"_s, u"valid"_s} << limit + 123 << original
+                                            << QByteArray(outage + second + tail.repeated(3) + tail);
+         QTest::newRow("changed") << QStringList{u"changed"_s, u"updated"_s} << limit + 123 << updated << QByteArray(first + second + full);
+@@ -121,7 +119,9 @@ private Q_SLOTS:
+             fixtureRequest.setRawHeader("X-Test-Log", attempts.fileName().toUtf8().toBase64());
+             auto *reply = new SecureWebDownloadReply(fixtureRequest, info.size, info.etag, scenario, this, helper);
+             connect(reply, &QNetworkReply::requestSent, this, [&] { ++rangeRequests; });
+-            connect(reply, &QIODevice::readyRead, this, [&] { dataReady = true; });
++            connect(reply, &QIODevice::readyRead, this, [&] {
++                dataReady = true;
++            });
+             connect(reply, &QNetworkReply::downloadProgress, this, [&](qint64 received, qint64) {
+                 verifiedBytes = received;
+             });
+diff --git a/test/testsecurewebdownloadreply.cpp b/test/testsecurewebdownloadreply.cpp
+index 5a2277478..d76a3646b 100644
+--- a/test/testsecurewebdownloadreply.cpp
++++ b/test/testsecurewebdownloadreply.cpp
+@@ -14,6 +14,8 @@
+ 
+ namespace
+ {
++using namespace Qt::StringLiterals;
++using OCC::SecureWebDownloadInfo;
+ using OCC::SecureWebDownloadReply;
+ 
+ QByteArray fixtureBytes(qint64 offset, qint64 length)
+@@ -128,12 +130,88 @@ QNetworkRequest fixtureRequest(qint64 size, qint64 resume = 0)
+     }
+     return request;
+ }
++
++class SavedRange final : public OCC::SecureWebDownloadPrefix
++{
++public:
++    [[nodiscard]] qint64 size() const override
++    {
++        return _bytes.size();
++    }
++    [[nodiscard]] QByteArray readRange(qint64 offset) override
++    {
++        return readable && offset == 0 ? _bytes : QByteArray{};
++    }
++    void appendRange(qint64 offset, const QByteArray &data) override
++    {
++        if (offset == 0) {
++            _bytes = data;
++        }
++    }
++    void clear() override
++    {
++        _bytes.clear();
++    }
++    bool readable = true;
++
++private:
++    QByteArray _bytes;
++};
+ }
+ 
+ class TestSecureWebDownloadReply : public QObject
+ {
+     Q_OBJECT
+ private Q_SLOTS:
++    void reopensWithVerifiedPrefix_data()
++    {
++        QTest::addColumn<QString>("scenario");
++        QTest::addColumn<QByteArray>("fileId");
++        QTest::addColumn<bool>("readable");
++        QTest::addColumn<int>("requests");
++        QTest::newRow("resume") << u"valid"_s << "original"_ba << true << 1;
++        QTest::newRow("different-file-same-tag") << u"valid"_s << "different"_ba << true << 2;
++        QTest::newRow("damaged-prefix") << u"valid"_s << "original"_ba << false << 3;
++        QTest::newRow("access-revoked") << u"unauthorized"_s << "original"_ba << true << 1;
++    }
++
++    void reopensWithVerifiedPrefix()
++    {
++        QFETCH(QString, scenario);
++        QFETCH(QByteArray, fileId);
++        QFETCH(bool, readable);
++        QFETCH(int, requests);
++        constexpr auto total = SecureWebDownloadReply::MaxChunkSize + 123;
++        auto request = fixtureRequest(total);
++        auto saved = QSharedPointer<SavedRange>::create();
++        saved->select(request.url(), "original", "\"revision\"", total);
++        saved->appendRange(0, fixtureBytes(0, SecureWebDownloadReply::MaxChunkSize));
++        saved->readable = readable;
++        const SecureWebDownloadInfo info{total, "revision", fileId, saved.toWeakRef()};
++        request.setAttribute(SecureWebDownloadInfo::RequestAttribute, QVariant::fromValue(info));
++        SecureWebDownloadReply reply(request, total, info.etag, scenario, nullptr, QCoreApplication::applicationFilePath());
++        QSignalSpy sent(&reply, &QNetworkReply::requestSent);
++        QSignalSpy metadata(&reply, &QNetworkReply::metaDataChanged);
++        QSignalSpy done(&reply, &QNetworkReply::finished);
++        QByteArray received;
++        connect(&reply, &QIODevice::readyRead, this, [&] {
++            received += reply.readAll();
++        });
++        QVERIFY(done.wait(std::chrono::seconds(90)));
++        QCOMPARE(sent.size(), requests);
++        QCOMPARE(metadata.size(), 1);
++        QCOMPARE(saved->size(), 0);
++        if (scenario == u"unauthorized"_s) {
++            QCOMPARE(reply.error(), QNetworkReply::AuthenticationRequiredError);
++            QVERIFY(received.isEmpty());
++        } else {
++            QCOMPARE(reply.error(), QNetworkReply::NoError);
++            QCOMPARE(reply.attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt(), 200);
++            QCOMPARE(reply.rawHeader("Content-Length").toLongLong(), total);
++            QCOMPARE(received, fixtureBytes(0, total));
++        }
++    }
++
+     void retriesOnlyTheMissingRange()
+     {
+         QTemporaryFile attempts;
