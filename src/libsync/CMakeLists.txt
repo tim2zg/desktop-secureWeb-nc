@@ -66,6 +66,8 @@ set(libsync_SRCS
     accessmanager.cpp
     securewebreply.h
     securewebreply.cpp
+    securewebdownloadreply.h
+    securewebdownloadreply.cpp
     configfile.h
     configfile.cpp
     abstractnetworkjob.h

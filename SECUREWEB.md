@@ -4,7 +4,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
 -->
 # SecureWeb desktop clients
 
-Last updated: 2026-12-10
+Last updated: 2026-12-11
 
 Audience: desktop users and homelab operators. These client forks add a native
 v2 envelope transport to Nextcloud Desktop and Element Desktop. Initial packages
@@ -23,6 +23,19 @@ On Linux, run `chmod +x nextcloud-secureweb-linux-x86_64.AppImage` before
 launching the downloaded AppImage. On Windows, run the downloaded installer.
 
 Browse the [Nextcloud Desktop fork releases](https://github.com/tim2zg/desktop-secureWeb-nc/releases).
+
+## Sync large files
+
+With a SecureWeb profile active, the desktop client can download files larger
+than 32 MiB in fully synced folders. It requests up to 16 MiB from WebDAV
+at a time and checks each range against the file size and ETag from discovery.
+If the file changes during transfer, the download stops. An interrupted
+download can resume from its saved offset while the file version still matches.
+
+The server must return HTTP 206 with the requested byte range and a strong
+ETag. Downloads for online-only placeholders, files of unknown size and files in Nextcloud
+end-to-end encrypted folders use the existing 32 MiB limit per response.
+Uploads use the desktop client's existing DAV chunking.
 
 ## Build the current Nextcloud connector
 
@@ -55,6 +68,14 @@ directory ending in a slash. Supply the test account's Basic authorization
 header value in `SECUREWEB_TEST_BASIC_AUTH` and optionally set
 `SECUREWEB_TEST_STATUS_URL` for the account origin's `status.php`. The test
 creates, reads, moves and deletes a temporary file in that directory.
+
+To check a multi-range download, seed a file larger than 32 MiB on the test
+server. Set `SECUREWEB_TEST_LARGE_URL` to its full DAV URL,
+`SECUREWEB_TEST_LARGE_SIZE` to its byte length, `SECUREWEB_TEST_LARGE_ETAG`
+to its strong DAV ETag and `SECUREWEB_TEST_LARGE_SHA256` to the lowercase
+SHA-256 of the original file. Run the same Qt tests with the helper, profile
+and authorization settings above. The download test checks the received bytes
+against the supplied size and hash.
 
 The steps below describe the pinned Windows prerelease connector and its JWT
 provisioning.

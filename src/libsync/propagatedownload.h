@@ -5,12 +5,13 @@
  */
 #pragma once
 
+#include "clientsideencryption.h"
+#include "foldermetadata.h"
+#include "networkjobs.h"
 #include "owncloudlib.h"
 #include "owncloudpropagator.h"
-#include "networkjobs.h"
-#include "clientsideencryption.h"
+#include "securewebdownloadreply.h"
 #include <common/checksums.h>
-#include "foldermetadata.h"
 
 #include <QBuffer>
 #include <QFile>
@@ -46,6 +47,7 @@ class OWNCLOUDSYNC_EXPORT GETFileJob : public AbstractNetworkJob
     /// Will be set to true once we've seen a 2xx response header
     bool _saveBodyToFile = false;
     qint64 _decompressionThresholdBase = 0;
+    SecureWebDownloadInfo _secureWebDownloadInfo;
 
 protected:
     qint64 _contentLength;
@@ -111,6 +113,10 @@ public:
 
     [[nodiscard]] qint64 decompressionThresholdBase() const { return _decompressionThresholdBase; }
     void setDecompressionThresholdBase(qint64 decompressionThresholdBase) { _decompressionThresholdBase = decompressionThresholdBase; }
+    void setSecureWebDownloadInfo(qint64 size, const QByteArray &etag)
+    {
+        _secureWebDownloadInfo = {size, etag};
+    }
 
 protected:
     virtual qint64 writeToDevice(const QByteArray &data);

@@ -115,6 +115,9 @@ void GETFileJob::start()
     for (QMap<QByteArray, QByteArray>::const_iterator it = _headers.begin(); it != _headers.end(); ++it) {
         req.setRawHeader(it.key(), it.value());
     }
+    if (_secureWebDownloadInfo.size > SecureWebReply::MaxBodySize) {
+        req.setAttribute(SecureWebDownloadInfo::RequestAttribute, QVariant::fromValue(_secureWebDownloadInfo));
+    }
 
     req.setPriority(QNetworkRequest::LowPriority); // Long downloads must not block non-propagation jobs.
     req.setDecompressedSafetyCheckThreshold(_decompressionThresholdBase + CustomDecompressedSafetyCheckThreshold);
@@ -737,6 +740,13 @@ void PropagateDownloadFile::startDownload()
         propagator()->_journal->commit("download file start");
     }
 
+    const bool useSecureWebRanges = _item->_size > SecureWebReply::MaxBodySize && !isEncrypted() && !SecureWebReply::profilePath().isEmpty();
+    if (useSecureWebRanges) {
+        // The connector serves the configured DAV origin. A direct download
+        // URL may use a different origin and does not provide a reliable ETag.
+        _item->_directDownloadUrl.clear();
+    }
+
     QMap<QByteArray, QByteArray> headers;
 
     if (_item->_directDownloadUrl.isEmpty()) {
@@ -759,6 +769,9 @@ void PropagateDownloadFile::startDownload()
     }
     if (_item->_size >= 0) {
         _job->setDecompressionThresholdBase(_item->_size);
+    }
+    if (useSecureWebRanges) {
+        _job->setSecureWebDownloadInfo(_item->_size, _item->_etag);
     }
     _job->setBandwidthManager(&propagator()->_bandwidthManager);
     connect(_job.data(), &GETFileJob::finishedSignal, this, &PropagateDownloadFile::slotGetFinished);
@@ -848,6 +861,14 @@ void PropagateDownloadFile::slotGetFinished()
         const bool fileLocked = _item->_httpErrorCode == 423;
         if (fileLocked) {
             qCWarning(lcPropagateDownload) << "server replied 423, file is Locked";
+        }
+
+        const bool secureWebFileChanged = _item->_httpErrorCode == 412 && job->reply()->request().attribute(SecureWebDownloadInfo::RequestAttribute).isValid();
+        if (secureWebFileChanged) {
+            propagator()->_anotherSyncNeeded = true;
+            propagator()->_journal->schedulePathForRemoteDiscovery(_item->_file);
+            job->setErrorString(tr("The file changed during download. Its metadata will be refreshed before retrying."));
+            job->setErrorStatus(SyncFileItem::SoftError);
         }
 
         // Don't keep the temporary file if it is empty or we

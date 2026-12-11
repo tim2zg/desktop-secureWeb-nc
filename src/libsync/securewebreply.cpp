@@ -149,6 +149,7 @@ void SecureWebReply::complete()
     }
     QJsonParseError parseError;
     const auto result = QJsonDocument::fromJson(_output, &parseError);
+    _output.clear();
     const auto object = result.object();
     const auto status = object.value(QStringLiteral("status")).toInt();
     if (parseError.error != QJsonParseError::NoError || status < 200 || status > 599

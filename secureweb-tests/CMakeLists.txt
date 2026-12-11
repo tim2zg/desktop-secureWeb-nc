@@ -11,3 +11,11 @@ add_executable(SecureWebReplyTest ../test/testsecurewebreply.cpp ../src/libsync/
 target_include_directories(SecureWebReplyTest PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../src")
 target_link_libraries(SecureWebReplyTest PRIVATE Qt6::Core Qt6::Network Qt6::Test)
 add_test(NAME SecureWebReplyTest COMMAND SecureWebReplyTest)
+
+add_executable(SecureWebDownloadReplyTest
+    ../test/testsecurewebdownloadreply.cpp
+    ../src/libsync/securewebdownloadreply.cpp
+    ../src/libsync/securewebreply.cpp)
+target_include_directories(SecureWebDownloadReplyTest PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+target_link_libraries(SecureWebDownloadReplyTest PRIVATE Qt6::Core Qt6::Network Qt6::Test)
+add_test(NAME SecureWebDownloadReplyTest COMMAND SecureWebDownloadReplyTest)

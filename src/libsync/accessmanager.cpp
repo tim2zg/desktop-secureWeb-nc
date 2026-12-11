@@ -15,10 +15,11 @@
 #include <QNetworkInformation>
 #include <QUuid>
 
-#include "cookiejar.h"
 #include "accessmanager.h"
 #include "common/utility.h"
+#include "cookiejar.h"
 #include "httplogger.h"
+#include "securewebdownloadreply.h"
 #include "securewebreply.h"
 
 namespace OCC {
@@ -134,7 +135,13 @@ QNetworkReply *AccessManager::createRequest(QNetworkAccessManager::Operation op,
                 newRequest.setRawHeader("Cookie", header);
             }
         }
-        const auto reply = new SecureWebReply(op, newRequest, outgoingData, profile, this);
+        const auto downloadInfo = newRequest.attribute(SecureWebDownloadInfo::RequestAttribute).value<SecureWebDownloadInfo>();
+        QNetworkReply *reply;
+        if (op == GetOperation && !outgoingData && downloadInfo.size > SecureWebReply::MaxBodySize) {
+            reply = new SecureWebDownloadReply(newRequest, downloadInfo.size, downloadInfo.etag, profile, this);
+        } else {
+            reply = new SecureWebReply(op, newRequest, outgoingData, profile, this);
+        }
         if (newRequest.attribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Automatic).toInt() == QNetworkRequest::Automatic) {
             connect(reply, &QNetworkReply::metaDataChanged, this, [this, reply] {
                 for (const auto &value : reply->headers().values(QHttpHeaders::WellKnownHeader::SetCookie)) {
