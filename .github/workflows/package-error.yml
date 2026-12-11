@@ -1,40 +1,120 @@
-name: Read Windows packaging error
+name: Windows SecureWeb range diagnostics
 on:
   push:
     branches: [ci/read-windows-package]
 permissions:
-  actions: read
+  contents: read
 jobs:
-  package-error:
-    runs-on: ubuntu-latest
+  range:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      CRAFT_TARGET: windows-msvc2022_64-cl
     steps:
-      - name: Read and redact the packaging failure
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          ref: 60d78fb1a828746c778953188644d1ca217f1ed9
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Restore exact release Craft dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ${{ github.workspace }}\CraftMaster
+            ${{ github.workspace }}\craftmaster.ini
+            ${{ github.workspace }}\craft-clone
+            ${{ github.workspace }}\${{ env.CRAFT_TARGET }}
+          key: Windows-craft-v1-windows-msvc2022_64-cl-python-3.12-6e684481b778f177944642f588e6e6f3ed95f558-0a90cd063b15a90d52b20108f5f22cd2b7841cd6-d9829275a569d3cf83e42ad9c50140074d01dd9f
+          fail-on-cache-miss: true
+      - name: Configure console, GUI and C stdio variants
         shell: python
         run: |
-          import os, re, subprocess
-          cmd = ["gh", "run", "view", "48787295179", "--log-failed", "--repo", "tim2zg/desktop-secureWeb-nc", "--job", "149990856032"]
-          result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-          if result.returncode:
-              detail = re.sub(r"https?://\S+|[A-Za-z0-9_-]{35,}", "[redacted]", result.stderr.decode(errors="replace")).strip()
-              print("::error title=Log reader::" + detail.replace("%", "%25").replace("\n", " ")[:360])
-              raise SystemExit(result.returncode)
-          raw = result.stdout.decode("utf-8-sig", errors="replace")
-          raw = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", raw)
-          lines = raw.splitlines()
-          for i, line in enumerate(lines):
-              if not re.search(r"(?:\*\*\*|Start\s+10:)", line) or "SecureWebDownloadReply" not in line:
-                  continue
-              if "Start " in line:
-                  continue
-              block = lines[max(0,i-3):i+35]
-              cleaned = []
-              for entry in block:
-                  msg = re.sub(r"^\S+Z\s+", "", entry.split("\t", 2)[-1]).strip()
-                  if not msg or re.search(r"authorization|bearer |password|cookie|gh_token", msg, re.I):
-                      continue
-                  msg = re.sub(r"https?://\S+|[A-Za-z0-9_-]{36,}", "[redacted]", msg)
-                  cleaned.append(msg.replace("%", "%25").replace("\r", "")[:400])
-              for j in range(0, min(48, len(cleaned)), 6):
-                  print("::notice title=Suite output " + str(i) + "-" + ("%03d" % j) + "::" + " // ".join(cleaned[j:j+6]))
+          from pathlib import Path
+          path = Path("test/testsecurewebdownloadreply.cpp")
+          baseline = path.read_text()
+          baseline = baseline.replace("QCOMPARE(reply.error(), QNetworkReply::NoError);", 'qInfo() << "range reply" << reply.error() << reply.errorString();\n        QCOMPARE(reply.error(), QNetworkReply::NoError);')
+          path.write_text(baseline)
+          example = baseline.replace("#include <QFile>", "#include <QFile>\n#include <cstdio>")
+          start = example.index("    QFile input;")
+          end = example.index("    QHttpHeaders requestHeaders;", start)
+          example = example[:start] + '''
+              QByteArray input;
+              for (int c; (c = std::getchar()) != EOF;) input.append(static_cast<char>(c));
+              const auto request = QJsonDocument::fromJson(input).object();
+          ''' + example[end:]
+          start = example.index("    QFile stream;")
+          end = example.index("    return 0;", start)
+          example = example[:start] + '''
+              for (qsizetype offset = 0; offset < output.size();) {
+                  const auto n = static_cast<size_t>(qMin<qsizetype>(65536, output.size() - offset));
+                  if (std::fwrite(output.constData()+offset, 1, n, stdout) != n) return 1;
+                  offset += n;
+              }
+              if (std::fflush(stdout)) return 1;
+          ''' + example[end:]
+          variant = Path("test/stdio-variant") / path.name
+          variant.parent.mkdir()
+          variant.write_text(example)
+          cmake = Path("secureweb-tests/CMakeLists.txt")
+          original = cmake.read_text()
+          target = original[original.index("add_executable(SecureWebDownloadReplyTest"):]
+          console = target.replace("SecureWebDownloadReplyTest", "RangeConsole")
+          stdio = target.replace("SecureWebDownloadReplyTest", "RangeStdio").replace("../test/testsecurewebdownloadreply.cpp", "../test/stdio-variant/testsecurewebdownloadreply.cpp")
+          cmake.write_text(original + "\n" + console + "\n" + stdio + '''
+          foreach(tgt SecureWebDownloadReplyTest RangeStdio)
+              set_target_properties(${tgt} PROPERTIES WIN32_EXECUTABLE TRUE)
+              if(TARGET Qt6::EntryPoint)
+                  target_link_libraries(${tgt} PRIVATE Qt6::EntryPoint)
+              endif()
+          endforeach()
+          ''')
+      - name: Build ranged reply tests
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:GITHUB_WORKSPACE $env:CRAFT_TARGET
+          "$prefix\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $env:PATH = "$prefix\bin;$env:PATH"
+          function diagnosticBuild {
+              $output = & cmake @args 2>&1
+              $code = $LASTEXITCODE
+              $output | Write-Output
+              if ($code -ne 0) {
+                  $e = ($output | Select-Object -Last 18) -join ' / '
+                  Write-Host "::error title=Compiler::$e"
+                  exit $code
+              }
+          }
+          diagnosticBuild -S secureweb-tests -B diag -G "Visual Studio 17 2022" -A x64 "-DCMAKE_PREFIX_PATH=$prefix"
+          diagnosticBuild --build diag --config Release --target SecureWebDownloadReplyTest RangeConsole RangeStdio --parallel 4
+      - name: Probe inherited pipes and capture QTest assertion results
+        shell: python
+        run: |
+          import base64, json, os, re, subprocess
+          from pathlib import Path
+
+          def note(title, message):
+              if re.search(r'bearer |password|gh_token|cookie', message, re.I):
+                  message = "[filtered]"
+              message = message.replace('%', '%25').replace('\r', '').replace('\n', ' / ')
+              print(f"::notice title={title}::{message[:4500]}", flush=True)
+
+          for variant in ("SecureWebDownloadReplyTest", "RangeConsole", "RangeStdio"):
+              binary = Path("diag/Release", variant + ".exe").resolve()
+              for size in (128, 16 * 1024 * 1024):
+                  request = {"method": "GET", "headers": [["Range", f"bytes=0-{size-1}"], ["If-Match", '"revision"'], ["Authorization", "Bearer fixture"], ["X-Test-Total", str(size)]]}
+                  proc = subprocess.run([str(binary), "--profile", "valid"], input=json.dumps(request).encode(), capture_output=True, timeout=50)
+                  try:
+                      result = json.loads(proc.stdout)
+                      count = len(base64.b64decode(result["body"], validate=True))
+                      answer = f"status {result['status']} decoded bytes {count}"
+                  except (KeyError, TypeError, ValueError):
+                      answer = "no parseable helper response"
+                  note(f"{variant} pipe {size}", f"exit {proc.returncode} stdout {len(proc.stdout)} stderr {len(proc.stderr)}; {answer}")
+              log = Path(os.environ["RUNNER_TEMP"], variant + ".txt")
+              proc = subprocess.run([str(binary), "-o", str(log)+",txt", "-v1"], stdin=subprocess.DEVNULL, capture_output=True, timeout=220)
+              text = log.read_text(encoding="utf-8-sig", errors="replace") if log.is_file() else "missing QTest report"
+              selected = [s.strip() for s in text.splitlines() if re.search(r"FAIL!|Actual\s*\(|Expected\s*\(|Loc:|range reply|Totals:|missing QTest|returned FALSE", s)]
+              note(f"{variant} QTest exit {proc.returncode}", " / ".join(selected))
