@@ -24,9 +24,11 @@ jobs:
           raw = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", raw)
           lines = raw.splitlines()
           for i, line in enumerate(lines):
-              if not re.search(r"Test\s+#?10:|Test\s+.*SecureWebDownloadReplyTest|Start\s+10:", line):
+              if not re.search(r"(?:\*\*\*|Start\s+10:)", line) or "SecureWebDownloadReply" not in line:
                   continue
-              block = lines[max(0,i-2):i+65]
+              if "Start " in line:
+                  continue
+              block = lines[max(0,i-3):i+35]
               cleaned = []
               for entry in block:
                   msg = re.sub(r"^\S+Z\s+", "", entry.split("\t", 2)[-1]).strip()
@@ -34,5 +36,5 @@ jobs:
                       continue
                   msg = re.sub(r"https?://\S+|[A-Za-z0-9_-]{36,}", "[redacted]", msg)
                   cleaned.append(msg.replace("%", "%25").replace("\r", "")[:400])
-              for j in range(0, len(cleaned), 4):
-                  print("::notice title=Suite output " + str(i) + "-" + ("%03d" % j) + "::" + " // ".join(cleaned[j:j+4]))
+              for j in range(0, min(48, len(cleaned)), 6):
+                  print("::notice title=Suite output " + str(i) + "-" + ("%03d" % j) + "::" + " // ".join(cleaned[j:j+6]))
