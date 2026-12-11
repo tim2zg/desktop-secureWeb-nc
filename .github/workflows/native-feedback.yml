@@ -1,0 +1,172 @@
+name: Native large placeholder validation with phase diagnostics
+'on':
+  push:
+    branches:
+    - ci/read-windows-package
+    paths:
+    - .github/workflows/native-feedback.yml
+permissions:
+  contents: read
+jobs:
+  native:
+    name: Native Windows placeholder reads with phase diagnostics
+    runs-on: windows-2022
+    env:
+      CRAFT_TARGET: windows-msvc2022_64-cl
+      CRAFT_MASTER_LOCATION: ${{ github.workspace }}\CraftMaster
+      CRAFT_MASTER_CONFIG: ${{ github.workspace }}\craftmaster.ini
+      PYTHON_VERSION: '3.12'
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 1
+        persist-credentials: false
+        ref: 05c061cedec79186355e28e23d7d0e46f94a86df
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    - name: Resolve Craft dependency revisions
+      id: craft-revisions
+      shell: pwsh
+      run: |
+        function configValue($key) {
+            $escapedKey = [regex]::Escape($key)
+            $matches = @(Select-String -Path "${{ env.CRAFT_MASTER_CONFIG }}" -Pattern "^\s*$escapedKey\s*=\s*(.+?)\s*$")
+            if($matches.Count -ne 1) {
+                throw "Expected exactly one $key value in craftmaster.ini."
+            }
+            return $matches[0].Matches[0].Groups[1].Value.Trim()
+        }
+
+        $craftRevision = configValue "CraftRevision"
+        $kdeBlueprintRef = configValue "craft/craft-blueprints-kde.revision"
+        $nextcloudBlueprintRef = configValue "craft/craft-blueprints-nextcloud.revision"
+
+        function remoteRevision($repository, $ref) {
+            $revision = git ls-remote $repository $ref
+            if($LASTEXITCODE -ne 0 -or !$revision) {
+                throw "Could not resolve $ref from $repository."
+            }
+            return ($revision -split '\s+')[0]
+        }
+
+        $kdeBlueprintRevision = remoteRevision "https://github.com/nextcloud/craft-blueprints-kde.git" "refs/heads/$kdeBlueprintRef"
+        $nextcloudBlueprintRevision = remoteRevision "https://github.com/nextcloud/craft-blueprints-nextcloud.git" "refs/heads/$nextcloudBlueprintRef"
+        @(
+            "kde_ref=$kdeBlueprintRef"
+            "nextcloud_ref=$nextcloudBlueprintRef"
+            "key=$craftRevision-$kdeBlueprintRevision-$nextcloudBlueprintRevision"
+        ) | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+    - name: Restore Craft dependencies
+      id: craft-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: |
+          ${{ env.CRAFT_MASTER_LOCATION }}
+          ${{ env.CRAFT_MASTER_CONFIG }}
+          ${{ github.workspace }}\craft-clone
+          ${{ github.workspace }}\${{ env.CRAFT_TARGET }}
+        key: ${{ runner.os }}-craft-v1-${{ env.CRAFT_TARGET }}-python-${{ env.PYTHON_VERSION }}-${{ steps.craft-revisions.outputs.key
+          }}
+        fail-on-cache-miss: true
+    - name: Setup PATH
+      shell: pwsh
+      run: |
+        echo "${{ github.workspace }}\${{ env.CRAFT_TARGET }}\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+    - name: Load pinned diagnostic driver
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        path: cfapi-diagnostic
+        ref: ${{ github.sha }}
+        persist-credentials: false
+        fetch-depth: 1
+    - name: Configure exact Craft source and dependencies
+      shell: pwsh
+      run: |
+        python "$env:CRAFT_MASTER_LOCATION/CraftMaster.py" --config "$env:CRAFT_MASTER_CONFIG" --target $env:CRAFT_TARGET -c --src-dir "$env:GITHUB_WORKSPACE" --configure nextcloud-client
+        if ($LASTEXITCODE -ne 0) { throw 'Native Craft configuration failed' }
+        $cache = "$env:GITHUB_WORKSPACE/$env:CRAFT_TARGET/build/nextcloud-client/work/build/CMakeCache.txt"
+        Get-Content $cache | Select-String '^CMAKE_HOME_DIRECTORY:INTERNAL='
+    - name: Baseline native fixture attempt 1
+      id: baseline1
+      shell: pwsh
+      env:
+        CFAPI_PHASE: baseline
+      run: |
+        python cfapi-diagnostic/diagnostic/native-feedback-driver.py
+        exit $LASTEXITCODE
+    - name: Baseline native fixture attempt 2
+      id: baseline2
+      shell: pwsh
+      env:
+        CFAPI_PHASE: baseline
+      run: |
+        python cfapi-diagnostic/diagnostic/native-feedback-driver.py
+        exit $LASTEXITCODE
+      if: steps.baseline1.outputs.result != 'accepted'
+    - name: Baseline native fixture attempt 3
+      id: baseline3
+      shell: pwsh
+      env:
+        CFAPI_PHASE: baseline
+      run: |
+        python cfapi-diagnostic/diagnostic/native-feedback-driver.py
+        exit $LASTEXITCODE
+      if: steps.baseline1.outputs.result != 'accepted' && steps.baseline2.outputs.result != 'accepted'
+    - name: Baseline native fixture attempt 4
+      id: baseline4
+      shell: pwsh
+      env:
+        CFAPI_PHASE: baseline
+      run: |
+        python cfapi-diagnostic/diagnostic/native-feedback-driver.py
+        exit $LASTEXITCODE
+      if: steps.baseline1.outputs.result != 'accepted' && steps.baseline2.outputs.result != 'accepted' && steps.baseline3.outputs.result
+        != 'accepted'
+    - name: Confirm baseline evidence
+      if: steps.baseline1.outputs.result != 'accepted' && steps.baseline2.outputs.result != 'accepted' && steps.baseline3.outputs.result
+        != 'accepted' && steps.baseline4.outputs.result != 'accepted'
+      shell: pwsh
+      run: throw 'Native acceptance evidence missing'
+    - name: Candidate native fixture attempt 1
+      id: candidate1
+      shell: pwsh
+      env:
+        CFAPI_PHASE: candidate
+      run: |
+        python cfapi-diagnostic/diagnostic/native-feedback-driver.py
+        exit $LASTEXITCODE
+    - name: Candidate native fixture attempt 2
+      id: candidate2
+      shell: pwsh
+      env:
+        CFAPI_PHASE: candidate
+      run: |
+        python cfapi-diagnostic/diagnostic/native-feedback-driver.py
+        exit $LASTEXITCODE
+      if: steps.candidate1.outputs.result != 'accepted'
+    - name: Candidate native fixture attempt 3
+      id: candidate3
+      shell: pwsh
+      env:
+        CFAPI_PHASE: candidate
+      run: |
+        python cfapi-diagnostic/diagnostic/native-feedback-driver.py
+        exit $LASTEXITCODE
+      if: steps.candidate1.outputs.result != 'accepted' && steps.candidate2.outputs.result != 'accepted'
+    - name: Candidate native fixture attempt 4
+      id: candidate4
+      shell: pwsh
+      env:
+        CFAPI_PHASE: candidate
+      run: |
+        python cfapi-diagnostic/diagnostic/native-feedback-driver.py
+        exit $LASTEXITCODE
+      if: steps.candidate1.outputs.result != 'accepted' && steps.candidate2.outputs.result != 'accepted' && steps.candidate3.outputs.result
+        != 'accepted'
+    - name: Confirm candidate evidence
+      if: steps.candidate1.outputs.result != 'accepted' && steps.candidate2.outputs.result != 'accepted' && steps.candidate3.outputs.result
+        != 'accepted' && steps.candidate4.outputs.result != 'accepted'
+      shell: pwsh
+      run: throw 'Native acceptance evidence missing'
+    timeout-minutes: 95
