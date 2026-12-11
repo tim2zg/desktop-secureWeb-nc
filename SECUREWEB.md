@@ -27,14 +27,24 @@ Browse the [Nextcloud Desktop fork releases](https://github.com/tim2zg/desktop-s
 ## Sync large files
 
 With a SecureWeb profile active, the desktop client can download files larger
-than 32 MiB in fully synced folders. It requests up to 16 MiB from WebDAV
-at a time and checks each range against the file size and ETag from discovery.
-If the file changes during transfer, the download stops. An interrupted
-download can resume from its saved offset while the file version still matches.
+than 32 MiB in fully synced folders and when opening Windows online-only files.
+It requests up to 16 MiB from WebDAV at a time and checks each range against
+the discovered file size and ETag. If the server file changes, the download
+stops. In fully synced folders, an interrupted download can resume from its
+saved offset while the file version still matches.
+
+On Windows, use your existing SecureWeb device profile and select **Virtual
+files** when setting up the sync folder.
+Double-click an online-only file in File Explorer to download and open it.
+For a file already on disk, use **Free up local space** in its context menu
+to make it online-only again.
+If the connection drops, restore it and open the file again. Windows starts a
+fresh download for that placeholder. If the file changed on the server, let
+Nextcloud refresh its metadata before reopening it.
 
 The server must return HTTP 206 with the requested byte range and a strong
-ETag. Downloads for online-only placeholders, files of unknown size and files in Nextcloud
-end-to-end encrypted folders use the existing 32 MiB limit per response.
+ETag. Files of unknown size and files in Nextcloud end-to-end encrypted folders
+retain the 32 MiB per-response limit.
 Uploads use the desktop client's existing DAV chunking.
 
 ## Build the current Nextcloud connector
@@ -60,6 +70,10 @@ cmake -S secureweb-tests -B build/secureweb-tests
 cmake --build build/secureweb-tests
 ctest --test-dir build/secureweb-tests --output-on-failure
 ```
+
+The full Windows build also has a `SecureWebCfApiTest` suite. From its build
+directory, run `ctest -R '^SecureWebCfApiTest$' --output-on-failure` to check
+opening large NTFS placeholders and reopening them after a failed transfer.
 
 For an end-to-end run against a test Nextcloud account, give the test the
 matching helper and profile paths via `SECUREWEB_TEST_HELPER` and

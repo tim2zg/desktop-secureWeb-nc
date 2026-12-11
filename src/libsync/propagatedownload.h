@@ -48,6 +48,7 @@ class OWNCLOUDSYNC_EXPORT GETFileJob : public AbstractNetworkJob
     bool _saveBodyToFile = false;
     qint64 _decompressionThresholdBase = 0;
     SecureWebDownloadInfo _secureWebDownloadInfo;
+    qint64 _pendingWriteLimit = 0;
 
 protected:
     qint64 _contentLength;
@@ -90,6 +91,7 @@ public:
     void newReplyHook(QNetworkReply *reply) override;
 
     void setBandwidthManager(BandwidthManager *bwm);
+    void setPendingWriteLimit(qint64 bytes);
     void setChoked(bool c);
     void setBandwidthLimited(bool b);
     void giveBandwidthQuota(qint64 q);

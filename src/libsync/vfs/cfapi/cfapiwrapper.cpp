@@ -89,7 +89,7 @@ OCC::PinState cfPinStateToPinState(CF_PIN_STATE state)
     }
 }
 
-void cfApiSendTransferInfo(const CF_CONNECTION_KEY &connectionKey,
+bool cfApiSendTransferInfo(const CF_CONNECTION_KEY &connectionKey,
                            const CF_TRANSFER_KEY &transferKey,
                            NTSTATUS status,
                            void *buffer,
@@ -114,11 +114,12 @@ void cfApiSendTransferInfo(const CF_CONNECTION_KEY &connectionKey,
     if (cfExecuteresult != S_OK) {
         qCCritical(lcCfApiWrapper) << "Couldn't send transfer info" << QString::number(transferKey.QuadPart, 16) << ":" << cfExecuteresult
                                    << QString::fromWCharArray(_com_error(cfExecuteresult).ErrorMessage());
+        return false;
     }
 
     const auto isDownloadFinished = ((offset + currentBlockLength) == totalLength);
     if (isDownloadFinished) {
-        return;
+        return true;
     }
 
     // refresh Windows Copy Dialog progress
@@ -134,6 +135,7 @@ void cfApiSendTransferInfo(const CF_CONNECTION_KEY &connectionKey,
         qCCritical(lcCfApiWrapper) << "Couldn't report provider progress" << QString::number(transferKey.QuadPart, 16) << ":" << cfReportProgressresult
                                    << QString::fromWCharArray(_com_error(cfReportProgressresult).ErrorMessage());
     }
+    return true;
 }
 
 void cfApiSendPlaceholdersTransferInfo(const CF_CONNECTION_KEY &connectionKey,
@@ -237,14 +239,14 @@ void CALLBACK cfApiFetchDataCallback(const CF_CALLBACK_INFO *callbackInfo, const
                               callbackInfo->FileSize.QuadPart);
     };
 
-    const auto sendTransferInfo = [=](QByteArray &data, qint64 offset) {
-        cfApiSendTransferInfo(callbackInfo->ConnectionKey,
-                              callbackInfo->TransferKey,
-                              STATUS_SUCCESS,
-                              data.data(),
-                              offset,
-                              data.length(),
-                              callbackInfo->FileSize.QuadPart);
+    const auto sendTransferInfo = [=](void *data, qint64 offset, qint64 length) {
+        return cfApiSendTransferInfo(callbackInfo->ConnectionKey,
+                                     callbackInfo->TransferKey,
+                                     STATUS_SUCCESS,
+                                     data,
+                                     offset,
+                                     length,
+                                     callbackInfo->FileSize.QuadPart);
     };
 
     auto vfs = reinterpret_cast<OCC::VfsCfApi *>(callbackInfo->CallbackContext);
@@ -272,12 +274,25 @@ void CALLBACK cfApiFetchDataCallback(const CF_CALLBACK_INFO *callbackInfo, const
     // the hydration request finishes before the connections were set up.
     // The data transfer wouldn't start at all in this case otherwise.
     bool hydrationRequestResult = false;
+    qint64 expectedSize = -1;
     QEventLoop loop;
-    QObject::connect(vfs, &OCC::VfsCfApi::hydrationRequestReady, &loop, [&](const QString &id) {
+    QObject::connect(vfs, &OCC::VfsCfApi::hydrationRequestReady, &loop, [&](const QString &id, qint64 size) {
         if (requestId == id) {
             hydrationRequestResult = true;
+            expectedSize = size;
             qCDebug(lcCfApiWrapper) << "Hydration request ready for" << path << requestId;
             loop.quit();
+        }
+    });
+
+    QEventLoop transferLoop;
+    bool producerFinished = false;
+    bool producerSucceeded = false;
+    QObject::connect(vfs, &OCC::VfsCfApi::hydrationRequestFinished, &transferLoop, [&](const QString &id, bool succeeded) {
+        if (requestId == id) {
+            producerFinished = true;
+            producerSucceeded = succeeded;
+            transferLoop.quit();
         }
     });
     QObject::connect(vfs, &OCC::VfsCfApi::hydrationRequestFailed, &loop, [&](const QString &id) {
@@ -318,88 +333,63 @@ void CALLBACK cfApiFetchDataCallback(const CF_CALLBACK_INFO *callbackInfo, const
     }
 
     QLocalSocket socket;
-    socket.connectToServer(requestId);
-    const auto connectResult = socket.waitForConnected();
-    if (!connectResult) {
-        qCWarning(lcCfApiWrapper) << "Couldn't connect the socket" << requestId << socket.error() << socket.errorString();
-        sendTransferError();
-        return;
-    }
-
-    QLocalSocket signalSocket;
-    const QString signalSocketName = requestId + ":cancellation";
-    signalSocket.connectToServer(signalSocketName);
-    const auto cancellationSocketConnectResult = signalSocket.waitForConnected();
-    if (!cancellationSocketConnectResult) {
-        qCWarning(lcCfApiWrapper) << "Couldn't connect the socket" << signalSocketName << signalSocket.error() << signalSocket.errorString();
-        sendTransferError();
-        return;
-    }
-
-    auto hydrationRequestCancelled = false;
-    QObject::connect(&signalSocket, &QLocalSocket::readyRead, &loop, [&] {
-        hydrationRequestCancelled = true;
-        qCCritical(lcCfApiWrapper) << "Hydration canceled for " << path << requestId;
-    });
-
-    // CFAPI expects sent blocks to be of a multiple of a block size.
-    // Only the last sent block is allowed to be of a different size than
-    // a multiple of a block size
+    // A slow filesystem must also apply backpressure to the pipe reader.
+    constexpr qint64 readBufferSize = 1024 * 1024;
+    socket.setReadBufferSize(readBufferSize);
     constexpr auto cfapiBlockSize = 4096;
     qint64 dataOffset = 0;
-    QByteArray protrudingData;
-
-    const auto alignAndSendData = [&](const QByteArray &receivedData) {
-        QByteArray data = protrudingData + receivedData;
-        protrudingData.clear();
-        if (data.size() < cfapiBlockSize) {
-            protrudingData = data;
+    QByteArray pending;
+    bool transferOk = expectedSize < 0 || expectedSize == callbackInfo->FileSize.QuadPart;
+    const auto drain = [&] {
+        if (!transferOk || (producerFinished && !producerSucceeded) || socket.bytesAvailable() == 0) {
             return;
         }
-        const auto protudingSize = data.size() % cfapiBlockSize;
-        protrudingData = data.right(protudingSize);
-        data.chop(protudingSize);
-        sendTransferInfo(data, dataOffset);
-        dataOffset += data.size();
+        pending.append(socket.readAll());
+        if (expectedSize >= 0 && pending.size() > expectedSize - dataOffset) {
+            transferOk = false;
+            transferLoop.quit();
+            return;
+        }
+        auto aligned = pending.size() - pending.size() % cfapiBlockSize;
+        // Windows accepts only aligned transfers before EOF. Hold the last
+        // block of a ranged download until the producer confirms completion.
+        if (aligned > 0 && expectedSize >= 0 && aligned == expectedSize - dataOffset) {
+            aligned -= cfapiBlockSize;
+        }
+        if (aligned > 0) {
+            transferOk = sendTransferInfo(pending.data(), dataOffset, aligned);
+            if (!transferOk) {
+                transferLoop.quit();
+                return;
+            }
+            dataOffset += aligned;
+            pending.remove(0, aligned);
+        }
     };
-
-    QObject::connect(&socket, &QLocalSocket::readyRead, &loop, [&] {
-        if (hydrationRequestCancelled) {
-            qCDebug(lcCfApiWrapper) << "Don't transfer data because request" << requestId << "was cancelled";
-            return;
+    QObject::connect(&socket, &QLocalSocket::readyRead, &transferLoop, drain);
+    QObject::connect(&socket, &QLocalSocket::disconnected, &transferLoop, &QEventLoop::quit);
+    if (transferOk && !producerFinished) {
+        socket.connectToServer(requestId);
+        if (!socket.waitForConnected()) {
+            transferOk = false;
+            qCWarning(lcCfApiWrapper) << "Couldn't connect the socket" << requestId << socket.errorString();
         }
-
-        const auto receivedData = socket.readAll();
-        if (receivedData.isEmpty()) {
-            qCWarning(lcCfApiWrapper) << "Unexpected empty data received" << requestId;
-            sendTransferError();
-            protrudingData.clear();
-            loop.quit();
-            return;
-        }
-        alignAndSendData(receivedData);
-    });
-
-    QObject::connect(vfs, &OCC::VfsCfApi::hydrationRequestFinished, &loop, [&](const QString &id) {
-        qDebug(lcCfApiWrapper) << "Hydration finished for request" << id;
-        if (requestId == id) {
-            loop.quit();
-        }
-    });
-
-    qCDebug(lcCfApiWrapper) << "Starting event loop 2";
-    loop.exec();
-
-    if (!hydrationRequestCancelled && !protrudingData.isEmpty()) {
-        qDebug(lcCfApiWrapper) << "Send remaining protruding data. Size:" << protrudingData.size();
-        sendTransferInfo(protrudingData, dataOffset);
+    }
+    // Pipe EOF and the queued job result are delivered independently.
+    while (transferOk && (!producerFinished || (producerSucceeded && socket.state() != QLocalSocket::UnconnectedState))) {
+        transferLoop.exec();
+    }
+    drain();
+    transferOk = transferOk && producerSucceeded && (expectedSize < 0 || pending.size() == expectedSize - dataOffset);
+    if (transferOk && !pending.isEmpty()) {
+        transferOk = sendTransferInfo(pending.data(), dataOffset, pending.size());
     }
 
     int hydrationJobResult = OCC::HydrationJob::Status::Error;
     const auto invokeFinalizeResult = QMetaObject::invokeMethod(
         vfs,
-        [&hydrationJobResult, vfs, requestId] {
-            return vfs->finalizeHydrationJob(requestId);
+        [vfs, requestId, transferOk] {
+            return vfs->finalizeHydrationJob(requestId, transferOk);
         },
         Qt::BlockingQueuedConnection,
         &hydrationJobResult);

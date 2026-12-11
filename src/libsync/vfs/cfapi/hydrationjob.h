@@ -15,6 +15,7 @@ namespace OCC {
 class EncryptedFolderMetadataHandler;
 class GETFileJob;
 class SyncJournalDb;
+class SyncJournalFileRecord;
 class VfsCfApi;
 
 namespace EncryptionHelper {
@@ -60,8 +61,8 @@ public:
     QString e2eMangledName() const;
     void setE2eMangledName(const QString &e2eMangledName);
 
-    qint64 fileTotalSize() const;
-    void setFileTotalSize(qint64 fileTotalSize);
+    void setFileMetadata(const SyncJournalFileRecord &record);
+    [[nodiscard]] bool usesSecureWebRanges() const;
 
     Status status() const;
 
@@ -69,9 +70,9 @@ public:
     [[nodiscard]] int statusCode() const;
     [[nodiscard]] QString errorString() const;
 
-    void start();
+    [[nodiscard]] bool start();
     void cancel();
-    void finalize(OCC::VfsCfApi *vfs);
+    void finalize(OCC::VfsCfApi *vfs, bool dataTransferSucceeded);
 
 Q_SIGNALS:
     void finished(HydrationJob *job);
@@ -81,35 +82,34 @@ private Q_SLOTS:
 
 private:
     void emitFinished(Status status);
+    [[nodiscard]] bool matchesPlaceholder(const SyncJournalFileRecord &record) const;
 
     void onNewConnection();
-    void onCancellationServerNewConnection();
     void onGetFinished();
 
     void handleNewConnection();
     void handleNewConnectionForEncryptedFile();
-
-    void startServerAndWaitForConnections();
 
     AccountPtr _account;
     QString _remoteSyncRootPath;
     QString _localPath;
     SyncJournalDb *_journal = nullptr;
     bool _isCancelled = false;
+    bool _producerFinished = false;
 
     QString _requestId;
     QString _folderPath;
 
     bool _isEncryptedFile = false;
     QString _e2eMangledName;
-    qint64 _fileTotalSize = 0;
+    qint64 _fileTotalSize = -1;
+    QByteArray _etag;
+    QByteArray _fileId;
 
     QLocalServer *_transferDataServer = nullptr;
-    QLocalServer *_signalServer = nullptr;
     QLocalSocket *_transferDataSocket = nullptr;
-    QLocalSocket *_signalSocket = nullptr;
     GETFileJob *_job = nullptr;
-    Status _status = Success;
+    Status _status = Error;
     int _errorCode = 0;
     int _statusCode = 0;
     QString _errorString;

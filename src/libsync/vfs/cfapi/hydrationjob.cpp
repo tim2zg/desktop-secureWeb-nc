@@ -106,14 +106,21 @@ void OCC::HydrationJob::setE2eMangledName(const QString &e2eMangledName)
     _e2eMangledName = e2eMangledName;
 }
 
-qint64 OCC::HydrationJob::fileTotalSize() const
+void OCC::HydrationJob::setFileMetadata(const SyncJournalFileRecord &record)
 {
-    return _fileTotalSize;
+    _fileTotalSize = record._fileSize;
+    _etag = record._etag;
+    _fileId = record._fileId;
 }
 
-void OCC::HydrationJob::setFileTotalSize(qint64 fileTotalSize)
+bool OCC::HydrationJob::matchesPlaceholder(const SyncJournalFileRecord &record) const
 {
-    _fileTotalSize = fileTotalSize;
+    return record.isValid() && record.isVirtualFile() && record._fileId == _fileId && record._etag == _etag && record._fileSize == _fileTotalSize;
+}
+
+bool OCC::HydrationJob::usesSecureWebRanges() const
+{
+    return SecureWebDownloadInfo::shouldUseRanges(_fileTotalSize, _isEncryptedFile);
 }
 
 OCC::HydrationJob::Status OCC::HydrationJob::status() const
@@ -136,7 +143,7 @@ QString OCC::HydrationJob::errorString() const
     return _errorString;
 }
 
-void OCC::HydrationJob::start()
+bool OCC::HydrationJob::start()
 {
     Q_ASSERT(_account);
     Q_ASSERT(_journal);
@@ -147,86 +154,52 @@ void OCC::HydrationJob::start()
     Q_ASSERT(_localPath.endsWith('/'));
     Q_ASSERT(!_folderPath.startsWith('/'));
 
-    const auto startServer = [this](const QString &serverName) -> QLocalServer * {
-        const auto server = new QLocalServer(this);
-        const auto listenResult = server->listen(serverName);
-        if (!listenResult) {
-            qCCritical(lcHydration) << "Couldn't get server to listen" << serverName
-                                    << _localPath << _folderPath;
-            if (!_isCancelled) {
-                emitFinished(Error);
-            }
-            return nullptr;
-        }
-        qCInfo(lcHydration) << "Server ready, waiting for connections" << serverName
-                            << _localPath << _folderPath;
-        return server;
-    };
-
-    // Start cancellation server
-    _signalServer = startServer(_requestId + ":cancellation");
-    Q_ASSERT(_signalServer);
-    if (!_signalServer) {
-        return;
-    }
-    connect(_signalServer, &QLocalServer::newConnection, this, &HydrationJob::onCancellationServerNewConnection);
-
-    // Start transfer data server
-    _transferDataServer = startServer(_requestId);
-    Q_ASSERT(_transferDataServer);
-    if (!_transferDataServer) {
-        return;
+    _transferDataServer = new QLocalServer(this);
+    if (!_transferDataServer->listen(_requestId)) {
+        qCWarning(lcHydration) << "Could not listen on hydration pipe" << _requestId << _transferDataServer->errorString();
+        return false;
     }
     connect(_transferDataServer, &QLocalServer::newConnection, this, &HydrationJob::onNewConnection);
+    return true;
 }
 
 void OCC::HydrationJob::cancel()
 {
+    if (_isCancelled) {
+        return;
+    }
     _isCancelled = true;
-    if (_job) {
-        _job->cancel();
-    }
-
-    if (_signalSocket) {
-        _signalSocket->write("cancelled");
-        _signalSocket->close();
-    }
-
-    if (_transferDataSocket) {
-        _transferDataSocket->close();
-    }
     emitFinished(Cancelled);
 }
 
 void OCC::HydrationJob::emitFinished(Status status)
 {
+    if (status == Success && usesSecureWebRanges()) {
+        SyncJournalFileRecord record;
+        if (!_journal->getFileRecord(_folderPath, &record) || !matchesPlaceholder(record)) {
+            status = Error;
+            _errorCode = QNetworkReply::ProtocolFailure;
+            _errorString = tr("The local placeholder changed during the download.");
+        }
+    }
     _status = status;
-    if (_signalSocket) {
-        _signalSocket->close();
+    const bool notify = !_producerFinished;
+    _producerFinished = true;
+    if (status != Success && _job) {
+        disconnect(_job, nullptr, this, nullptr);
+        _job->cancel();
+        _job = nullptr;
     }
-
-    if (status == Success) {
-        connect(_transferDataSocket, &QLocalSocket::disconnected, this, [=, this] {
-            _transferDataSocket->close();
-            Q_EMIT finished(this);
-        });
-        _transferDataSocket->disconnectFromServer();
-        return;
-    }
-
     if (_transferDataSocket) {
-        _transferDataSocket->close();
+        if (status == Success) {
+            _transferDataSocket->disconnectFromServer();
+        } else {
+            _transferDataSocket->abort();
+        }
     }
-
-    Q_EMIT finished(this);
-}
-
-void OCC::HydrationJob::onCancellationServerNewConnection()
-{
-    Q_ASSERT(!_signalSocket);
-
-    qCInfo(lcHydration) << "Got new connection on cancellation server" << _requestId << _folderPath;
-    _signalSocket = _signalServer->nextPendingConnection();
+    if (notify) {
+        Q_EMIT finished(this);
+    }
 }
 
 void OCC::HydrationJob::onNewConnection()
@@ -234,6 +207,16 @@ void OCC::HydrationJob::onNewConnection()
     Q_ASSERT(!_transferDataSocket);
     Q_ASSERT(!_job);
 
+    if (_producerFinished) {
+        return;
+    }
+    _transferDataSocket = _transferDataServer->nextPendingConnection();
+    _transferDataServer->close();
+    connect(_transferDataSocket, &QLocalSocket::disconnected, this, [this] {
+        if (!_producerFinished) {
+            emitFinished(Error);
+        }
+    });
     if (isEncryptedFile()) {
         handleNewConnectionForEncryptedFile();
     } else {
@@ -241,22 +224,24 @@ void OCC::HydrationJob::onNewConnection()
     }
 }
 
-void OCC::HydrationJob::finalize(OCC::VfsCfApi *vfs)
+void OCC::HydrationJob::finalize(OCC::VfsCfApi *vfs, bool dataTransferSucceeded)
 {
-    // Mark the file as hydrated in the sync journal
+    if (!dataTransferSucceeded && !_isCancelled) {
+        emitFinished(Error);
+    }
     SyncJournalFileRecord record;
     if (!_journal->getFileRecord(_folderPath, &record)) {
+        _status = Error;
         qCWarning(lcHydration) << "could not get file from local DB" << _folderPath;
         return;
     }
-    Q_ASSERT(record.isValid());
     if (!record.isValid()) {
+        _status = Error;
         qCWarning(lcHydration) << "Couldn't find record to update after hydration" << _requestId << _folderPath;
-        // emitFinished(Error);
         return;
     }
 
-    if (_isCancelled) {
+    if (_isCancelled && !usesSecureWebRanges()) {
         // Remove placeholder file because there might be already pumped
         // some data into it
         QFile::remove(_localPath + _folderPath);
@@ -266,27 +251,32 @@ void OCC::HydrationJob::finalize(OCC::VfsCfApi *vfs)
         return;
     }
 
-    switch(_status) {
-    case Success:
+    if (usesSecureWebRanges() && !matchesPlaceholder(record)) {
+        _status = Error;
+        return;
+    }
+    if (_status == Success) {
         record._type = ItemTypeFile;
-        break;
-    case Error:
-    case Cancelled:
+        if (!usesSecureWebRanges()) {
+            // Keep the size delivered to Windows, including after native decryption.
+            record._fileSize = FileSystem::getSize(localPath() + folderPath());
+        }
+    } else {
         record._type = CSyncEnums::ItemTypeVirtualFile;
-        break;
-    };
-
-    // store the actual size of a file that has been decrypted as we will need its actual size when dehydrating it if requested
-    record._fileSize = FileSystem::getSize(localPath() + folderPath());
+    }
 
     const auto result = _journal->setFileRecord(record);
     if (!result) {
+        _status = Error;
         qCWarning(lcHydration) << "Error when setting the file record to the database" << record._path << result.error();
     }
 }
 
 void OCC::HydrationJob::slotFetchMetadataJobFinished(int statusCode, const QString &message)
 {
+    if (_producerFinished) {
+        return;
+    }
     if (statusCode != 200) {
         qCCritical(lcHydration) << "Failed to find encrypted metadata information of remote file" << e2eMangledName() << message;
         emitFinished(Error);
@@ -307,7 +297,6 @@ void OCC::HydrationJob::slotFetchMetadataJobFinished(int statusCode, const QStri
     for (const FolderMetadata::EncryptedFile &file : files) {
         if (encryptedFileExactName == file.encryptedFilename) {
             qCDebug(lcHydration) << "Found matching encrypted metadata for file, starting download" << _requestId << _folderPath;
-            _transferDataSocket = _transferDataServer->nextPendingConnection();
             _job = new GETEncryptedFileJob(_account, Utility::trailingSlashPath(_remoteSyncRootPath) + e2eMangledName(), _transferDataSocket, {}, {}, 0, file, this);
             if (_fileTotalSize >= 0) {
                 _job->setDecompressionThresholdBase(_fileTotalSize);
@@ -318,14 +307,16 @@ void OCC::HydrationJob::slotFetchMetadataJobFinished(int statusCode, const QStri
             return;
         }
     }
+    emitFinished(Error);
 }
 
 void OCC::HydrationJob::onGetFinished()
 {
     _errorCode = _job->reply()->error();
     _statusCode = _job->reply()->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    if (_errorCode != 0 || (_statusCode != 200 && _statusCode != 204)) {
-        _errorString = _job->reply()->errorString();
+    const bool failed = _errorCode != 0 || (_statusCode != 200 && _statusCode != 204) || _job->errorStatus() != SyncFileItem::NoStatus;
+    if (failed) {
+        _errorString = _job->errorString();
     }
     
     if (!_errorString.isEmpty()) {
@@ -342,7 +333,7 @@ void OCC::HydrationJob::onGetFinished()
         return;
     }
 
-    if (_errorCode) {
+    if (failed) {
         emitFinished(Error);
         return;
     }
@@ -352,8 +343,12 @@ void OCC::HydrationJob::onGetFinished()
 void OCC::HydrationJob::handleNewConnection()
 {
     qCInfo(lcHydration) << "Got new connection starting GETFileJob" << _requestId << _folderPath;
-    _transferDataSocket = _transferDataServer->nextPendingConnection();
     _job = new GETFileJob(_account, Utility::trailingSlashPath(_remoteSyncRootPath) + _folderPath, _transferDataSocket, {}, {}, 0, this);
+    if (usesSecureWebRanges()) {
+        _job->setSecureWebDownloadInfo(_fileTotalSize, _etag);
+        _job->setExpectedContentLength(_fileTotalSize);
+        _job->setPendingWriteLimit(SecureWebDownloadReply::MaxChunkSize);
+    }
     if (_fileTotalSize >= 0) {
         _job->setDecompressionThresholdBase(_fileTotalSize);
     }

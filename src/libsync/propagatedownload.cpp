@@ -255,6 +255,12 @@ void GETFileJob::setBandwidthManager(BandwidthManager *bwm)
     _bandwidthManager = bwm;
 }
 
+void GETFileJob::setPendingWriteLimit(qint64 bytes)
+{
+    _pendingWriteLimit = bytes;
+    connect(_device, &QIODevice::bytesWritten, this, &GETFileJob::slotReadyRead, Qt::QueuedConnection);
+}
+
 void GETFileJob::setChoked(bool c)
 {
     _bandwidthChoked = c;
@@ -301,8 +307,14 @@ void GETFileJob::slotReadyRead()
             break;
         }
         qint64 toRead = bufferSize;
+        if (_pendingWriteLimit > 0) {
+            toRead = qMin(toRead, _pendingWriteLimit - _device->bytesToWrite());
+            if (toRead <= 0) {
+                break;
+            }
+        }
         if (_bandwidthLimited) {
-            toRead = qMin(qint64(bufferSize), _bandwidthQuota);
+            toRead = qMin(toRead, _bandwidthQuota);
             if (toRead == 0) {
                 qCDebug(lcGetJob) << "Out of quota";
                 break;
@@ -740,7 +752,7 @@ void PropagateDownloadFile::startDownload()
         propagator()->_journal->commit("download file start");
     }
 
-    const bool useSecureWebRanges = _item->_size > SecureWebReply::MaxBodySize && !isEncrypted() && !SecureWebReply::profilePath().isEmpty();
+    const bool useSecureWebRanges = SecureWebDownloadInfo::shouldUseRanges(_item->_size, isEncrypted());
     if (useSecureWebRanges) {
         // The connector serves the configured DAV origin. A direct download
         // URL may use a different origin and does not provide a reliable ETag.

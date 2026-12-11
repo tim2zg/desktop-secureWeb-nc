@@ -515,10 +515,6 @@ void VfsCfApi::scheduleHydrationJob(const QString &requestId, const QString &fol
         return;
     }
 
-    if (d->hydrationJobs.isEmpty()) {
-        Q_EMIT beginHydrating();
-    }
-
     auto job = new HydrationJob(this);
     job->setAccount(params().account);
     job->setRemoteSyncRootPath(params().remotePath);
@@ -528,25 +524,32 @@ void VfsCfApi::scheduleHydrationJob(const QString &requestId, const QString &fol
     job->setFolderPath(folderPath);
     job->setIsEncryptedFile(record.isE2eEncrypted());
     job->setE2eMangledName(record._e2eMangledName);
-    job->setFileTotalSize(record._fileSize);
+    job->setFileMetadata(record);
     connect(job, &HydrationJob::finished, this, &VfsCfApi::onHydrationJobFinished);
+    if (!job->start()) {
+        job->deleteLater();
+        Q_EMIT hydrationRequestFailed(requestId);
+        return;
+    }
+    if (d->hydrationJobs.isEmpty()) {
+        Q_EMIT beginHydrating();
+    }
     d->hydrationJobs << job;
-    job->start();
-    Q_EMIT hydrationRequestReady(requestId);
+    Q_EMIT hydrationRequestReady(requestId, job->usesSecureWebRanges() ? record._fileSize : -1);
 }
 
 void VfsCfApi::onHydrationJobFinished(HydrationJob *job)
 {
     Q_ASSERT(d->hydrationJobs.contains(job));
     qCInfo(lcCfApi) << "Hydration job finished" << job->requestId() << job->folderPath() << job->status();
-    Q_EMIT hydrationRequestFinished(job->requestId());
+    Q_EMIT hydrationRequestFinished(job->requestId(), job->status() == HydrationJob::Success);
     if (!job->errorString().isEmpty()) {
         params().account->reportClientStatus(ClientStatusReportingStatus::DownloadError_Virtual_File_Hydration_Failure);
         Q_EMIT failureHydrating(job->errorCode(), job->statusCode(), job->errorString(), job->folderPath());
     }
 }
 
-int VfsCfApi::finalizeHydrationJob(const QString &requestId)
+int VfsCfApi::finalizeHydrationJob(const QString &requestId, bool dataTransferSucceeded)
 {
     qCDebug(lcCfApi) << "Finalize hydration job" << requestId;
     // Find matching hydration job for request id
@@ -554,11 +557,15 @@ int VfsCfApi::finalizeHydrationJob(const QString &requestId)
 
     // If found, finalize it
     if (hydrationJob) {
-        hydrationJob->finalize(this);
+        hydrationJob->finalize(this, dataTransferSucceeded);
         d->hydrationJobs.removeAll(hydrationJob);
         hydrationJob->deleteLater();
         if (d->hydrationJobs.isEmpty()) {
             Q_EMIT doneHydrating();
+        }
+        if (hydrationJob->statusCode() == 412 && hydrationJob->usesSecureWebRanges()) {
+            params().journal->schedulePathForRemoteDiscovery(hydrationJob->folderPath());
+            Q_EMIT needSync();
         }
         return hydrationJob->status();
     }

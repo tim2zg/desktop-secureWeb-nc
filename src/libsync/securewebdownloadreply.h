@@ -12,6 +12,11 @@ namespace OCC
 struct SecureWebDownloadInfo {
     static constexpr auto RequestAttribute = static_cast<QNetworkRequest::Attribute>(QNetworkRequest::User + 2);
 
+    static bool shouldUseRanges(qint64 size, bool encrypted)
+    {
+        return size > SecureWebReply::MaxBodySize && !encrypted && !SecureWebReply::profilePath().isEmpty();
+    }
+
     qint64 size = -1;
     QByteArray etag;
 };
