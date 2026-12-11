@@ -14,13 +14,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: python
         run: |
-          import os, re, subprocess
+          import io, os, re, subprocess, zipfile
           from datetime import datetime, timezone
-          p = subprocess.run(["gh","api","repos/tim2zg/desktop-secureWeb-nc/actions/jobs/150257581715/logs"],capture_output=True)
-          if p.returncode:
-              print("::notice title=Native runner progress::Job log is still being finalized.")
+          errors = []
+          lines = []
+          for cmd in [
+              ["gh","api","repos/tim2zg/desktop-secureWeb-nc/actions/jobs/150257581715/logs"],
+              ["gh","run","view","48862689251","--job","150257581715","--repo","tim2zg/desktop-secureWeb-nc","--log"],
+              ["gh","api","repos/tim2zg/desktop-secureWeb-nc/actions/runs/48862689251/attempts/1/logs"],
+          ]:
+              p=subprocess.run(cmd,capture_output=True)
+              if p.returncode:
+                  errors.append(re.sub(r"https?://\S+", "[URL]", p.stderr.decode(errors="replace")).strip()[:140])
+                  continue
+              data=p.stdout
+              if zipfile.is_zipfile(io.BytesIO(data)):
+                  with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                      data=b"\n".join(archive.read(n) for n in archive.namelist() if n.lower().endswith(".txt"))
+              lines=data.decode("utf-8-sig",errors="replace").splitlines()
+              if lines: break
+          if not lines:
+              print("::notice title=Native runner progress::" + " | ".join(errors).replace("%","%25").replace("\n"," "))
               raise SystemExit(0)
-          lines = p.stdout.decode("utf-8-sig",errors="replace").splitlines()
           output = []
           for entry in lines:
               if not re.match(r"^\d{4}-\d{2}-\d{2}T", entry):
