@@ -14,10 +14,10 @@ index 813975e2d..fa0404676 100644
  elseif(LINUX) # elseif(LINUX OR APPLE)
 diff --git a/test/testsecurewebcfapi.cpp b/test/testsecurewebcfapi.cpp
 new file mode 100644
-index 000000000..5197cc50a
+index 000000000..ddab3dd51
 --- /dev/null
 +++ b/test/testsecurewebcfapi.cpp
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,165 @@
 +/*
 + * SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
 + * SPDX-License-Identifier: GPL-2.0-or-later
@@ -104,6 +104,7 @@ index 000000000..5197cc50a
 +        const auto helper = QCoreApplication::applicationDirPath() + u"/SecureWebDownloadReplyTest.exe"_s;
 +        QVERIFY(QFileInfo::exists(helper));
 +        QList<SecureWebDownloadInfo> downloads;
++        qint64 verifiedBytes = 0;
 +        folder.setServerOverride([&](QNetworkAccessManager::Operation op, const QNetworkRequest &request, QIODevice *) -> QNetworkReply * {
 +            if (op != QNetworkAccessManager::GetOperation || getFilePathFromUrl(request.url()) != name) {
 +                return nullptr;
@@ -116,7 +117,11 @@ index 000000000..5197cc50a
 +            auto fixtureRequest = request;
 +            fixtureRequest.setRawHeader("Authorization", "Bearer fixture");
 +            fixtureRequest.setRawHeader("X-Test-Total", QByteArray::number(fileSize));
-+            return new SecureWebDownloadReply(fixtureRequest, info.size, info.etag, scenario, this, helper);
++            auto *reply = new SecureWebDownloadReply(fixtureRequest, info.size, info.etag, scenario, this, helper);
++            connect(reply, &QNetworkReply::downloadProgress, this, [&](qint64 received, qint64) {
++                verifiedBytes = received;
++            });
++            return reply;
 +        });
 +
 +        QProcess reader;
@@ -137,6 +142,7 @@ index 000000000..5197cc50a
 +            QCOMPARE(downloads.size(), 1);
 +            QCOMPARE(downloads.first().size, fileSize);
 +            QCOMPARE(downloads.first().etag, "revision");
++            QCOMPARE(verifiedBytes, SecureWebDownloadReply::MaxChunkSize);
 +            if (scenario == u"changed"_s) {
 +                QCOMPARE(failures.first().at(1).toInt(), 412);
 +                folder.remoteModifier().setContents(name, 'R');
@@ -158,6 +164,7 @@ index 000000000..5197cc50a
 +        QCOMPARE(downloads.size(), 1);
 +        QCOMPARE(downloads.first().size, fileSize);
 +        QCOMPARE(downloads.first().etag, scenario == u"updated"_s ? "revised" : "revision");
++        QCOMPARE(verifiedBytes, fileSize);
 +        QVERIFY(failures.isEmpty());
 +        QVERIFY(folder.syncJournal().getFileRecord(name, &record));
 +        QCOMPARE(record._type, ItemTypeFile);
