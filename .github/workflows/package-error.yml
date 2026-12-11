@@ -1,40 +1,187 @@
-name: Inspect historical Cloud Files API outcomes
-on:
+name: Native large online-only file acceptance
+'on':
   push:
-    branches: [ci/read-windows-package]
+    branches:
+    - ci/read-windows-package
+    paths:
+    - .github/workflows/package-error.yml
 permissions:
-  actions: read
+  contents: read
 jobs:
-  history:
-    runs-on: ubuntu-latest
+  cfapi:
+    name: Windows Explorer placeholder reads before and after ranged hydration
+    runs-on: windows-2022
+    env:
+      CRAFT_TARGET: windows-msvc2022_64-cl
+      CRAFT_MASTER_LOCATION: ${{ github.workspace }}\CraftMaster
+      CRAFT_MASTER_CONFIG: ${{ github.workspace }}\craftmaster.ini
+      PYTHON_VERSION: '3.12'
     steps:
-      - name: Extract CTest suite names, outcomes and durations
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: python
-        run: |
-          import io, re, subprocess, zipfile
-          repo = "tim2zg/desktop-secureWeb-nc"
-          builds = [(48787295179,149990856032), (48664656983,149574414549), (48659416560,149556082600), (48641364881,149491493806), (48794903265,150017359775)]
-          for rid,jid in builds:
-              measures = []
-              failures = []
-              commands = [
-                  ["gh","run","view",str(rid),"--repo",repo,"--job",str(jid),"--log"],
-                  ["gh","api",f"repos/{repo}/actions/jobs/{jid}/logs"],
-                  ["gh","api",f"repos/{repo}/actions/runs/{rid}/attempts/1/logs"]]
-              for command in commands:
-                  result = subprocess.run(command,capture_output=True)
-                  if result.returncode:
-                      error = result.stderr.decode(errors="replace")
-                      error = re.sub(r"https?://\S+","[url]",error).replace("\n"," ")
-                      failures.append(error[:130])
-                      continue
-                  content = result.stdout
-                  if zipfile.is_zipfile(io.BytesIO(content)):
-                      with zipfile.ZipFile(io.BytesIO(content)) as archive:
-                          content = b"\n".join(archive.read(name) for name in archive.namelist() if re.search(r"windows|run tests",name,re.I))
-                  records = re.finditer(rb"Test\s+#?\d+:\s+SyncCfApiTest\s+\.+\s*\**(Passed|Failed|Timeout|Exception)[^\r\n]*?([0-9.]+) sec",content)
-                  measures = sorted({(m[1].decode(),m[2].decode()) for m in records})
-                  if measures: break
-              print(f"::notice title=CFAPI {rid} job {jid}::suite {measures}, reader {' | '.join(failures)}",flush=True)
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 1
+        persist-credentials: false
+        ref: 05c061cedec79186355e28e23d7d0e46f94a86df
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    - name: Resolve Craft dependency revisions
+      id: craft-revisions
+      shell: pwsh
+      run: |
+        function configValue($key) {
+            $escapedKey = [regex]::Escape($key)
+            $matches = @(Select-String -Path "${{ env.CRAFT_MASTER_CONFIG }}" -Pattern "^\s*$escapedKey\s*=\s*(.+?)\s*$")
+            if($matches.Count -ne 1) {
+                throw "Expected exactly one $key value in craftmaster.ini."
+            }
+            return $matches[0].Matches[0].Groups[1].Value.Trim()
+        }
+
+        $craftRevision = configValue "CraftRevision"
+        $kdeBlueprintRef = configValue "craft/craft-blueprints-kde.revision"
+        $nextcloudBlueprintRef = configValue "craft/craft-blueprints-nextcloud.revision"
+
+        function remoteRevision($repository, $ref) {
+            $revision = git ls-remote $repository $ref
+            if($LASTEXITCODE -ne 0 -or !$revision) {
+                throw "Could not resolve $ref from $repository."
+            }
+            return ($revision -split '\s+')[0]
+        }
+
+        $kdeBlueprintRevision = remoteRevision "https://github.com/nextcloud/craft-blueprints-kde.git" "refs/heads/$kdeBlueprintRef"
+        $nextcloudBlueprintRevision = remoteRevision "https://github.com/nextcloud/craft-blueprints-nextcloud.git" "refs/heads/$nextcloudBlueprintRef"
+        @(
+            "kde_ref=$kdeBlueprintRef"
+            "nextcloud_ref=$nextcloudBlueprintRef"
+            "key=$craftRevision-$kdeBlueprintRevision-$nextcloudBlueprintRevision"
+        ) | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+    - name: Restore Craft dependencies
+      id: craft-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: |
+          ${{ env.CRAFT_MASTER_LOCATION }}
+          ${{ env.CRAFT_MASTER_CONFIG }}
+          ${{ github.workspace }}\craft-clone
+          ${{ github.workspace }}\${{ env.CRAFT_TARGET }}
+        key: ${{ runner.os }}-craft-v1-${{ env.CRAFT_TARGET }}-python-${{ env.PYTHON_VERSION }}-${{ steps.craft-revisions.outputs.key
+          }}
+        fail-on-cache-miss: true
+    - name: Setup PATH
+      shell: pwsh
+      run: |
+        echo "${{ github.workspace }}\${{ env.CRAFT_TARGET }}\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+    - name: Compile
+      shell: pwsh
+      run: |
+        function craft() {
+            python "${{ env.CRAFT_MASTER_LOCATION }}\CraftMaster.py" --config "${{ env.CRAFT_MASTER_CONFIG }}" --target ${{ env.CRAFT_TARGET }} -c $args
+            if($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}
+        }
+
+        craft --src-dir ${{ github.workspace }} nextcloud-client
+    - name: Verify baseline placeholder reads
+      shell: python
+      env:
+        CFAPI_PHASE: baseline
+      run: "import os\nimport re\nimport subprocess\nimport time\nimport xml.etree.ElementTree as ET\nfrom pathlib import\
+        \ Path\n\nroot = Path.cwd()\nbuild = root / os.environ[\"CRAFT_TARGET\"] / \"build/nextcloud-client/work/build\"\n\
+        project = \"SecureWebCfApiTest\"\nremote = \"https://github.com/tim2zg/desktop-secureWeb-nc.git\"\nbranch = \"refs/heads/ci/read-windows-package\"\
+        \nsource = \"diagnostic/hydration-trial\"\nphase = os.environ[\"CFAPI_PHASE\"]\nbase_dir = Path(os.environ[\"RUNNER_TEMP\"\
+        ]) / \"cfapi-patch-trial\"\nbase_dir.mkdir(exist_ok=True)\nmarker = base_dir / \"applied.patch\"\nvswhere = Path(os.environ[\"\
+        ProgramFiles(x86)\"]) / \"Microsoft Visual Studio/Installer/vswhere.exe\"\nvs = subprocess.check_output([str(vswhere),\
+        \ \"-latest\", \"-products\", \"*\", \"-requires\", \"Microsoft.VisualStudio.Component.VC.Tools.x86.x64\", \"-property\"\
+        , \"installationPath\"], text=True).strip()\nvcvars = Path(vs) / \"VC/Auxiliary/Build/vcvars64.bat\"\n\ndef note(title,\
+        \ msg):\n    msg = re.sub(r\"https?://\\S+|[A-Za-z0-9_-]{40,}\", \"[\u2026]\", msg)\n    msg = re.sub(r\"(?i)(?:authorization|bearer|password|cookie)\\\
+        s*[:=]?\\s*[^\\s,]+\", \"[redacted]\", msg)\n    msg = msg.replace(\"%\", \"%25\").replace(\"\\r\", \"\").replace(\"\
+        \\n\", \" / \")\n    print(f\"::notice title={title}::{msg[:3500]}\", flush=True)\n\ndef fetch_patch(filename):\n\
+        \    result = subprocess.run([\"git\",\"show\",f\"FETCH_HEAD:{source}/{filename}\"], capture_output=True)\n    return\
+        \ result.stdout if result.returncode == 0 else b\"\"\n\ndef apply_patch(patch, reverse=False):\n    args = [\"git\"\
+        , \"-c\", \"core.autocrlf=false\", \"apply\", \"--ignore-space-change\", \"--whitespace=nowarn\"]\n    if reverse:\n\
+        \        args.append(\"--reverse\")\n    subprocess.run(args, input=patch, check=True)\n\ndef build_and_test():\n\
+        \    log_path = base_dir / f\"{phase}-build.log\"\n    batch = base_dir / \"rebuild.cmd\"\n    batch.write_text(f'@echo\
+        \ off\\ncall \"{vcvars}\" >nul\\nif errorlevel 1 exit /b 1\\ncmake --build \"{build}\" --config Release --target {project}\\\
+        nexit /b %errorlevel%\\n')\n    with log_path.open(\"wb\") as log:\n        code = subprocess.run([\"cmd\",\"/d\"\
+        ,\"/c\",str(batch)], stdout=log, stderr=subprocess.STDOUT, timeout=1200).returncode\n    if code:\n        lines =\
+        \ log_path.read_text(errors=\"replace\").splitlines()\n        hints = [x for x in lines if re.search(r\"fatal|error|unresolved\
+        \ external|undefined reference\",x,re.I)]\n        note(f\"{phase} compile failed\", \" | \".join((hints or lines[-8:])[:10]))\n\
+        \        return False\n    result_xml = base_dir / f\"{phase}-native.xml\"\n    result_txt = base_dir / f\"{phase}-native.txt\"\
+        \n    for path in (result_xml,result_txt):\n        path.unlink(missing_ok=True)\n    cmd=[str(build / \"bin\" / (project+\"\
+        .exe\")), \"-o\", str(result_xml)+\",xml\",\"-o\",str(result_txt)+\",txt\",\"-v1\"]\n    try:\n        result=subprocess.run(cmd,cwd=build/\"\
+        bin\",timeout=300)\n        exit_code=result.returncode\n    except subprocess.TimeoutExpired:\n        exit_code=124\n\
+        \    if not result_xml.is_file():\n        note(f\"{phase} missing Qt report\",f\"runner exit {exit_code}; last lines\
+        \ \" + \" | \".join(result_txt.read_text(errors=\"replace\").splitlines()[-12:]) if result_txt.exists() else f\"runner\
+        \ exit {exit_code}\")\n        return False\n    try:\n        suite=ET.parse(result_xml).getroot()\n    except ET.ParseError:\n\
+        \        note(f\"{phase} incomplete Qt report\",f\"runner exit {exit_code} / \" + \" | \".join(result_txt.read_text(errors=\"\
+        replace\").splitlines()[-12:]))\n        return False\n    states=[]\n    cases=[]\n    for func in suite.findall(\"\
+        TestFunction\"):\n        name=func.get(\"name\",\"\")\n        if name in (\"initTestCase\",\"cleanupTestCase\"):\n\
+        \            continue\n        for e in func.findall(\"Incident\"):\n            kind=e.get(\"type\",\"\")\n     \
+        \       states.append(kind)\n            desc=e.findtext(\"Description\") or \"\"\n            cases.append(f\"{name}({e.findtext('DataTag')\
+        \ or ''}) {kind} {Path(e.get('file') or '').name}:{e.get('line','')} {desc[:250]}\".strip())\n        for e in func.findall(\"\
+        Message\"):\n            if e.get(\"type\") in {\"skip\",\"qfatal\"}:\n                states.append(e.get(\"type\"\
+        ))\n                cases.append(f\"{name} {e.get('type')} {(e.findtext('Description') or '')[:250]}\")\n    note(f\"\
+        {phase} Windows placeholder reads\",f\"exit {exit_code}; \"+\" | \".join(cases[:16]))\n    if phase==\"baseline\"\
+        :\n        return bool(states) and exit_code!=0 and \"fail\" in states\n    return bool(states) and exit_code==0 and\
+        \ set(states)=={\"pass\"}\n\nlast=b\"\"\nremaining=0\nuntil=time.monotonic()+35*60\nwhile time.monotonic()<until:\n\
+        \    subprocess.run([\"git\",\"fetch\",\"--quiet\",\"--depth\",\"1\",\"--no-tags\",remote,branch],check=True)\n  \
+        \  tests=fetch_patch(\"tests.patch\")\n    impl=fetch_patch(\"implementation.patch\") if phase==\"candidate\" else\
+        \ b\"\"\n    patch=tests + impl\n    if not tests or (phase==\"candidate\" and not impl) or patch==last:\n       \
+        \ time.sleep(20)\n        continue\n    last=patch\n    if marker.exists():\n        apply_patch(marker.read_bytes(),True)\n\
+        \        marker.unlink()\n    apply_patch(patch)\n    marker.write_bytes(patch)\n    diffed=subprocess.check_output([\"\
+        git\",\"diff\",\"--stat\"],text=True)\n    note(f\"Testing {phase} patch\",diffed)\n    if build_and_test():\n   \
+        \     print(f\"{phase} acceptance passed\",flush=True)\n        break\nelse:\n    raise SystemExit(\"No passing \"\
+        +phase+\" result before diagnostic deadline\")\n"
+    - name: Verify candidate placeholder reads
+      shell: python
+      env:
+        CFAPI_PHASE: candidate
+      run: "import os\nimport re\nimport subprocess\nimport time\nimport xml.etree.ElementTree as ET\nfrom pathlib import\
+        \ Path\n\nroot = Path.cwd()\nbuild = root / os.environ[\"CRAFT_TARGET\"] / \"build/nextcloud-client/work/build\"\n\
+        project = \"SecureWebCfApiTest\"\nremote = \"https://github.com/tim2zg/desktop-secureWeb-nc.git\"\nbranch = \"refs/heads/ci/read-windows-package\"\
+        \nsource = \"diagnostic/hydration-trial\"\nphase = os.environ[\"CFAPI_PHASE\"]\nbase_dir = Path(os.environ[\"RUNNER_TEMP\"\
+        ]) / \"cfapi-patch-trial\"\nbase_dir.mkdir(exist_ok=True)\nmarker = base_dir / \"applied.patch\"\nvswhere = Path(os.environ[\"\
+        ProgramFiles(x86)\"]) / \"Microsoft Visual Studio/Installer/vswhere.exe\"\nvs = subprocess.check_output([str(vswhere),\
+        \ \"-latest\", \"-products\", \"*\", \"-requires\", \"Microsoft.VisualStudio.Component.VC.Tools.x86.x64\", \"-property\"\
+        , \"installationPath\"], text=True).strip()\nvcvars = Path(vs) / \"VC/Auxiliary/Build/vcvars64.bat\"\n\ndef note(title,\
+        \ msg):\n    msg = re.sub(r\"https?://\\S+|[A-Za-z0-9_-]{40,}\", \"[\u2026]\", msg)\n    msg = re.sub(r\"(?i)(?:authorization|bearer|password|cookie)\\\
+        s*[:=]?\\s*[^\\s,]+\", \"[redacted]\", msg)\n    msg = msg.replace(\"%\", \"%25\").replace(\"\\r\", \"\").replace(\"\
+        \\n\", \" / \")\n    print(f\"::notice title={title}::{msg[:3500]}\", flush=True)\n\ndef fetch_patch(filename):\n\
+        \    result = subprocess.run([\"git\",\"show\",f\"FETCH_HEAD:{source}/{filename}\"], capture_output=True)\n    return\
+        \ result.stdout if result.returncode == 0 else b\"\"\n\ndef apply_patch(patch, reverse=False):\n    args = [\"git\"\
+        , \"-c\", \"core.autocrlf=false\", \"apply\", \"--ignore-space-change\", \"--whitespace=nowarn\"]\n    if reverse:\n\
+        \        args.append(\"--reverse\")\n    subprocess.run(args, input=patch, check=True)\n\ndef build_and_test():\n\
+        \    log_path = base_dir / f\"{phase}-build.log\"\n    batch = base_dir / \"rebuild.cmd\"\n    batch.write_text(f'@echo\
+        \ off\\ncall \"{vcvars}\" >nul\\nif errorlevel 1 exit /b 1\\ncmake --build \"{build}\" --config Release --target {project}\\\
+        nexit /b %errorlevel%\\n')\n    with log_path.open(\"wb\") as log:\n        code = subprocess.run([\"cmd\",\"/d\"\
+        ,\"/c\",str(batch)], stdout=log, stderr=subprocess.STDOUT, timeout=1200).returncode\n    if code:\n        lines =\
+        \ log_path.read_text(errors=\"replace\").splitlines()\n        hints = [x for x in lines if re.search(r\"fatal|error|unresolved\
+        \ external|undefined reference\",x,re.I)]\n        note(f\"{phase} compile failed\", \" | \".join((hints or lines[-8:])[:10]))\n\
+        \        return False\n    result_xml = base_dir / f\"{phase}-native.xml\"\n    result_txt = base_dir / f\"{phase}-native.txt\"\
+        \n    for path in (result_xml,result_txt):\n        path.unlink(missing_ok=True)\n    cmd=[str(build / \"bin\" / (project+\"\
+        .exe\")), \"-o\", str(result_xml)+\",xml\",\"-o\",str(result_txt)+\",txt\",\"-v1\"]\n    try:\n        result=subprocess.run(cmd,cwd=build/\"\
+        bin\",timeout=300)\n        exit_code=result.returncode\n    except subprocess.TimeoutExpired:\n        exit_code=124\n\
+        \    if not result_xml.is_file():\n        note(f\"{phase} missing Qt report\",f\"runner exit {exit_code}; last lines\
+        \ \" + \" | \".join(result_txt.read_text(errors=\"replace\").splitlines()[-12:]) if result_txt.exists() else f\"runner\
+        \ exit {exit_code}\")\n        return False\n    try:\n        suite=ET.parse(result_xml).getroot()\n    except ET.ParseError:\n\
+        \        note(f\"{phase} incomplete Qt report\",f\"runner exit {exit_code} / \" + \" | \".join(result_txt.read_text(errors=\"\
+        replace\").splitlines()[-12:]))\n        return False\n    states=[]\n    cases=[]\n    for func in suite.findall(\"\
+        TestFunction\"):\n        name=func.get(\"name\",\"\")\n        if name in (\"initTestCase\",\"cleanupTestCase\"):\n\
+        \            continue\n        for e in func.findall(\"Incident\"):\n            kind=e.get(\"type\",\"\")\n     \
+        \       states.append(kind)\n            desc=e.findtext(\"Description\") or \"\"\n            cases.append(f\"{name}({e.findtext('DataTag')\
+        \ or ''}) {kind} {Path(e.get('file') or '').name}:{e.get('line','')} {desc[:250]}\".strip())\n        for e in func.findall(\"\
+        Message\"):\n            if e.get(\"type\") in {\"skip\",\"qfatal\"}:\n                states.append(e.get(\"type\"\
+        ))\n                cases.append(f\"{name} {e.get('type')} {(e.findtext('Description') or '')[:250]}\")\n    note(f\"\
+        {phase} Windows placeholder reads\",f\"exit {exit_code}; \"+\" | \".join(cases[:16]))\n    if phase==\"baseline\"\
+        :\n        return bool(states) and exit_code!=0 and \"fail\" in states\n    return bool(states) and exit_code==0 and\
+        \ set(states)=={\"pass\"}\n\nlast=b\"\"\nremaining=0\nuntil=time.monotonic()+35*60\nwhile time.monotonic()<until:\n\
+        \    subprocess.run([\"git\",\"fetch\",\"--quiet\",\"--depth\",\"1\",\"--no-tags\",remote,branch],check=True)\n  \
+        \  tests=fetch_patch(\"tests.patch\")\n    impl=fetch_patch(\"implementation.patch\") if phase==\"candidate\" else\
+        \ b\"\"\n    patch=tests + impl\n    if not tests or (phase==\"candidate\" and not impl) or patch==last:\n       \
+        \ time.sleep(20)\n        continue\n    last=patch\n    if marker.exists():\n        apply_patch(marker.read_bytes(),True)\n\
+        \        marker.unlink()\n    apply_patch(patch)\n    marker.write_bytes(patch)\n    diffed=subprocess.check_output([\"\
+        git\",\"diff\",\"--stat\"],text=True)\n    note(f\"Testing {phase} patch\",diffed)\n    if build_and_test():\n   \
+        \     print(f\"{phase} acceptance passed\",flush=True)\n        break\nelse:\n    raise SystemExit(\"No passing \"\
+        +phase+\" result before diagnostic deadline\")\n"
+    timeout-minutes: 100
