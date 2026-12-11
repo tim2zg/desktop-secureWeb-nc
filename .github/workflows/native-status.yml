@@ -1,0 +1,33 @@
+name: Read native placeholder test progress
+on:
+  push:
+    branches: [ci/read-windows-package]
+    paths: [.github/workflows/native-status.yml]
+permissions:
+  actions: read
+jobs:
+  progress:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report the native test or compile outcome
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import os, re, subprocess
+          from datetime import datetime, timezone
+          p = subprocess.run(["gh","api","repos/tim2zg/desktop-secureWeb-nc/actions/jobs/150257581715/logs"],capture_output=True)
+          if p.returncode:
+              print("::notice title=Native runner progress::Job log is still being finalized.")
+              raise SystemExit(0)
+          lines = p.stdout.decode("utf-8-sig",errors="replace").splitlines()
+          output = []
+          for entry in lines:
+              if not re.match(r"^\d{4}-\d{2}-\d{2}T", entry):
+                  continue
+              msg = re.sub(r"^\S+\s+","",entry)
+              if msg.startswith(("##[notice]", "::notice")):
+                  msg = re.sub(r"https?://\S+|[A-Za-z0-9_-]{40,}","[redacted]",msg)
+                  msg = re.sub(r"(?i)(?:bearer|authorization|password|cookie)\s*[:=]?\s*[^\s,]+","[redacted]",msg)
+                  output.append(msg)
+          print("::notice title=Stored native runner progress::Read "+str(len(lines))+" lines at "+str(datetime.now(timezone.utc))+"; "+(" | ".join(output[-5:])[:3200] or "no Qt diagnostic lines so far").replace("%","%25"))
