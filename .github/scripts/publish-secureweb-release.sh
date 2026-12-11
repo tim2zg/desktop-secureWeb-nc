@@ -31,13 +31,16 @@ assets=(
 )
 notes="$bundle/notes.md"
 cat > "$notes" <<EOF
-Linux x86-64 AppImage and Windows x86-64 installer built by GitHub Actions.
+Both desktop packages include the matching SecureWeb helper. Large downloads
+automatically retry a missing range after a brief network interruption.
+
+[Windows installer](https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$windows_asset) · [Linux AppImage](https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$linux_asset) · [SHA-256 checksums](https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/SHA256SUMS.txt)
+
+[Set up your device](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/SECUREWEB.md#install-a-build-from-github) · [Open large Windows online-only files](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/SECUREWEB.md#sync-large-files)
 
 - Desktop commit: $GITHUB_SHA
 - SecureWeb helper source commit: $helper_revision
 - Build and test run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
-- Installation and profile setup: SECUREWEB.md
-- Installer SHA-256 checksums: SHA256SUMS.txt
 EOF
 
 tag_commit() {

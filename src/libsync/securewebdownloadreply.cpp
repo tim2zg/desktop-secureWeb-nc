@@ -103,11 +103,47 @@ void SecureWebDownloadReply::requestChunk()
     connect(_chunk, &QNetworkReply::finished, this, &SecureWebDownloadReply::chunkFinished);
 }
 
+bool SecureWebDownloadReply::scheduleRetry()
+{
+    constexpr int maxRetries = 2;
+    if (_retries >= maxRetries) {
+        return false;
+    }
+    const int status = _chunk->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const bool unavailable = status == 408 || status == 429 || status == 502 || status == 503 || status == 504;
+    if (!unavailable && _chunk->error() != TemporaryNetworkFailureError && _chunk->error() != TimeoutError) {
+        return false;
+    }
+
+    int delaySeconds = _retries + 1;
+    const auto retryAfter = _chunk->headers().values(QHttpHeaders::WellKnownHeader::RetryAfter);
+    if (!retryAfter.isEmpty()) {
+        // Leave longer or ambiguous waits to the sync engine instead of
+        // tying up an open file or retrying ahead of the server's deadline.
+        bool ok = false;
+        const int seconds = retryAfter.front().toInt(&ok);
+        if (retryAfter.size() != 1 || !ok || seconds < 0 || seconds > 10) {
+            return false;
+        }
+        delaySeconds = qMax(delaySeconds, seconds);
+    }
+
+    // Only validated ranges advance _offset. Each new helper invocation
+    // seals a fresh request for the same bytes and strong ETag.
+    ++_retries;
+    discardChunk();
+    QTimer::singleShot(std::chrono::seconds(delaySeconds), Qt::PreciseTimer, this, &SecureWebDownloadReply::requestChunk);
+    return true;
+}
+
 void SecureWebDownloadReply::chunkFinished()
 {
     const auto status = _chunk->attribute(QNetworkRequest::HttpStatusCodeAttribute);
     const bool first = _offset == _start;
     if (_chunk->error() != NoError) {
+        if (scheduleRetry()) {
+            return;
+        }
         const auto error = _chunk->error();
         const auto message = _chunk->errorString();
         setAttribute(QNetworkRequest::HttpStatusCodeAttribute, status);
@@ -150,6 +186,7 @@ void SecureWebDownloadReply::chunkFinished()
         return;
     }
 
+    _retries = 0;
     _chunkReady = true;
     _offset += length;
     if (first) {

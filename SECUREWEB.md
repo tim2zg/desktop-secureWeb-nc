@@ -2,45 +2,64 @@
 SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
 SPDX-License-Identifier: GPL-2.0-or-later
 -->
-# SecureWeb desktop clients
+# Nextcloud Desktop with SecureWeb
 
 Last updated: 2026-12-11
 
-Audience: desktop users and homelab operators. These client forks add a native
-v2 envelope transport to Nextcloud Desktop and Element Desktop. Initial packages
-are Windows x64 prereleases. Native application encryption and permissions remain
-separate from SecureWeb transport protection.
+The Windows and Linux packages include the SecureWeb transport helper.
+If you already use the current connector, quit Nextcloud, install the new
+build and reopen the app. Your device profile and sync folders carry over.
 
 ## Install a build from GitHub
 
-Successful builds of `master` publish a prerelease with a Linux x86-64
-AppImage, a Windows x86-64 installer and `SHA256SUMS.txt`. Both packages
-include the SecureWeb desktop transport. Use the commit in the release's
-`secureweb-core-revision.txt` to build your matching gateway and generate
-the client profile.
+Choose a **SecureWeb Desktop** prerelease with an installer or AppImage for
+your platform. Each release includes `SHA256SUMS.txt`.
+[Download a desktop build](https://github.com/tim2zg/desktop-secureWeb-nc/releases)
 
-On Linux, run `chmod +x nextcloud-secureweb-linux-x86_64.AppImage` before
-launching the downloaded AppImage. On Windows, run the downloaded installer.
+For a first installation, get your device's private `secureweb.json` from
+the gateway administrator. If you run the gateway, use the SecureWeb commit
+listed in `secureweb-core-revision.txt` to generate the profile.
+[Configure the connector](https://github.com/tim2zg/secureWeb/blob/release/nextcloud-desktop/docs/NEXTCLOUD-DESKTOP.md#configure-the-connector-and-client)
 
-Browse the [Nextcloud Desktop fork releases](https://github.com/tim2zg/desktop-secureWeb-nc/releases).
+1. Quit Nextcloud, including the tray app. Keep the profile outside your
+   synced folders and restrict it to your user account.
+2. Install the client and select the profile for your device.
+
+   - **Windows** — Run the installer. Open **Edit environment variables for
+     your account** from Start and create the user variable
+     `SECUREWEB_NEXTCLOUD_PROFILE` with the full path to `secureweb.json`.
+     Start Nextcloud from the Start menu.
+   - **Linux** — Save the profile as `~/.config/Nextcloud/secureweb.json`
+     (under `$XDG_CONFIG_HOME` if set), set its permissions to `600`, then run
+     `chmod +x nextcloud-secureweb-linux-x86_64.AppImage` and launch the AppImage.
+
+3. Enter the **Nextcloud account URL** from the profile's `upstream_origin`
+   field. Sign in with your Nextcloud username and an app password generated
+   in **Personal settings → Security**. If the wizard opens a browser, quit
+   the client and check the profile location before signing in.
 
 ## Sync large files
 
 With a SecureWeb profile active, the desktop client can download files larger
 than 32 MiB in fully synced folders and when opening Windows online-only files.
 It requests up to 16 MiB from WebDAV at a time and checks each range against
-the discovered file size and ETag. If the server file changes, the download
-stops. In fully synced folders, an interrupted download can resume from its
-saved offset while the file version still matches.
+the discovered file size and ETag.
+
+On a brief outage the client automatically retries the missing range up to
+twice, normally after one second and then two seconds. Already verified ranges
+stay in place during those attempts. The client stops if the server file
+changes. In fully synced folders, a later sync can resume from its saved
+offset while the file version still matches.
 
 On Windows, use your existing SecureWeb device profile and select **Virtual
 files** when setting up the sync folder.
 Double-click an online-only file in File Explorer to download and open it.
 For a file already on disk, use **Free up local space** in its context menu
 to make it online-only again.
-If the connection drops, restore it and open the file again. Windows starts a
-fresh download for that placeholder. If the file changed on the server, let
-Nextcloud refresh its metadata before reopening it.
+If Windows reports a failed read after the retries, restore the connection
+and reopen the file. This starts a fresh download for that placeholder.
+If the file changed on the server, let Nextcloud refresh its metadata
+before reopening it.
 
 The server must return HTTP 206 with the requested byte range and a strong
 ETag. Files of unknown size and files in Nextcloud end-to-end encrypted folders
@@ -73,7 +92,8 @@ ctest --test-dir build/secureweb-tests --output-on-failure
 
 The full Windows build also has a `SecureWebCfApiTest` suite. From its build
 directory, run `ctest -R '^SecureWebCfApiTest$' --output-on-failure` to check
-opening large NTFS placeholders and reopening them after a failed transfer.
+opening large NTFS placeholders, automatic recovery within the same read
+and reopening after a failed transfer.
 
 For an end-to-end run against a test Nextcloud account, give the test the
 matching helper and profile paths via `SECUREWEB_TEST_HELPER` and
@@ -91,8 +111,8 @@ SHA-256 of the original file. Run the same Qt tests with the helper, profile
 and authorization settings above. The download test checks the received bytes
 against the supplied size and hash.
 
-The steps below describe the pinned Windows prerelease connector and its JWT
-provisioning.
+<details>
+<summary>Historical setup for Windows v0.1.0 with JWT provisioning</summary>
 
 ## Pinned Windows prerelease
 
@@ -189,3 +209,5 @@ revocation on a deployed database, installer execution or a homelab deployment.
 Run the [build commands](https://github.com/00ong/secureWeb/blob/codex/desktop-clients/docs/BUILD.md) and the client forks' release workflows;
 publish artifacts only after their test/build jobs succeed. Check release notes
 for the exact source revision, executed validation and outstanding live tests.
+
+</details>

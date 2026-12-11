@@ -48,6 +48,7 @@ protected:
 private:
     void start();
     void requestChunk();
+    [[nodiscard]] bool scheduleRetry();
     void chunkFinished();
     void discardChunk();
     void fail(NetworkError error, const QString &message);
@@ -58,6 +59,7 @@ private:
     const QString _program;
     qint64 _start = 0;
     qint64 _offset = 0;
+    int _retries = 0;
     SecureWebReply *_chunk = nullptr;
     bool _chunkReady = false;
 };

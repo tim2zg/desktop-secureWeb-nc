@@ -18,6 +18,7 @@ namespace OCC {
 namespace {
 constexpr qint64 MaxOutput = 48 * 1024 * 1024;
 constexpr int TimeoutMs = 80000;
+constexpr int TemporaryFailureExitCode = 75; // EX_TEMPFAIL from secureweb-desktop-transport
 
 bool isRedirect(int status)
 {
@@ -114,6 +115,10 @@ SecureWebReply::SecureWebReply(QNetworkAccessManager::Operation operation, const
         });
         connect(_process, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
             if (isFinished()) { return; }
+            if (status == QProcess::NormalExit && code == TemporaryFailureExitCode) {
+                fail(TemporaryNetworkFailureError, tr("The SecureWeb gateway is temporarily unavailable."));
+                return;
+            }
             if (code != 0 || status != QProcess::NormalExit) {
                 fail(UnknownNetworkError, QStringLiteral("SecureWeb encrypted request failed; check profile, session and service")); return;
             }
