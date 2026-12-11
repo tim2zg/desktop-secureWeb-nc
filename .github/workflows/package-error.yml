@@ -29,42 +29,24 @@ jobs:
             ${{ github.workspace }}\${{ env.CRAFT_TARGET }}
           key: Windows-craft-v1-windows-msvc2022_64-cl-python-3.12-6e684481b778f177944642f588e6e6f3ed95f558-0a90cd063b15a90d52b20108f5f22cd2b7841cd6-d9829275a569d3cf83e42ad9c50140074d01dd9f
           fail-on-cache-miss: true
-      - name: Configure console, GUI and C stdio variants
+      - name: Rebuild baseline and unambiguous nested JSON header fixtures
         shell: python
         run: |
+          import re
           from pathlib import Path
           path = Path("test/testsecurewebdownloadreply.cpp")
           baseline = path.read_text()
-          baseline = baseline.replace("QCOMPARE(reply.error(), QNetworkReply::NoError);", 'qInfo() << "range reply" << reply.error() << reply.errorString();\n        QCOMPARE(reply.error(), QNetworkReply::NoError);')
-          path.write_text(baseline)
-          example = baseline.replace("#include <QFile>", "#include <QFile>\n#include <cstdio>")
-          start = example.index("    QFile input;")
-          end = example.index("    QHttpHeaders requestHeaders;", start)
-          example = example[:start] + '''
-              QByteArray input;
-              for (int c; (c = std::getchar()) != EOF;) input.append(static_cast<char>(c));
-              const auto request = QJsonDocument::fromJson(input).object();
-          ''' + example[end:]
-          start = example.index("    QFile stream;")
-          end = example.index("    return 0;", start)
-          example = example[:start] + '''
-              for (qsizetype offset = 0; offset < output.size();) {
-                  const auto n = static_cast<size_t>(qMin<qsizetype>(65536, output.size() - offset));
-                  if (std::fwrite(output.constData()+offset, 1, n, stdout) != n) return 1;
-                  offset += n;
-              }
-              if (std::fflush(stdout)) return 1;
-          ''' + example[end:]
-          variant = Path("test/stdio-variant") / path.name
+          variant = Path("test/header-variant") / path.name
           variant.parent.mkdir()
-          variant.write_text(example)
+          candidate, count = re.subn(r'headers = QJsonArray\{(QJsonArray\{[^;]+?\})\};', r'headers = {}; headers.append(\1);', baseline)
+          assert count == 2
+          variant.write_text(candidate)
           cmake = Path("secureweb-tests/CMakeLists.txt")
           original = cmake.read_text()
           target = original[original.index("add_executable(SecureWebDownloadReplyTest"):]
-          console = target.replace("SecureWebDownloadReplyTest", "RangeConsole")
-          stdio = target.replace("SecureWebDownloadReplyTest", "RangeStdio").replace("../test/testsecurewebdownloadreply.cpp", "../test/stdio-variant/testsecurewebdownloadreply.cpp")
-          cmake.write_text(original + "\n" + console + "\n" + stdio + '''
-          foreach(tgt SecureWebDownloadReplyTest RangeStdio)
+          fixed = target.replace("SecureWebDownloadReplyTest", "RangeHeaders").replace("../test/testsecurewebdownloadreply.cpp", "../test/header-variant/testsecurewebdownloadreply.cpp")
+          cmake.write_text(original + "\n" + fixed + '''
+          foreach(tgt SecureWebDownloadReplyTest RangeHeaders)
               set_target_properties(${tgt} PROPERTIES WIN32_EXECUTABLE TRUE)
               if(TARGET Qt6::EntryPoint)
                   target_link_libraries(${tgt} PRIVATE Qt6::EntryPoint)
@@ -88,7 +70,7 @@ jobs:
               }
           }
           diagnosticBuild -S secureweb-tests -B diag -G "Visual Studio 17 2022" -A x64 "-DCMAKE_PREFIX_PATH=$prefix"
-          diagnosticBuild --build diag --config Release --target SecureWebDownloadReplyTest RangeConsole RangeStdio --parallel 4
+          diagnosticBuild --build diag --config Release --target SecureWebDownloadReplyTest RangeHeaders --parallel 4
       - name: Probe inherited pipes and capture QTest assertion results
         shell: python
         run: |
@@ -101,20 +83,17 @@ jobs:
               message = message.replace('%', '%25').replace('\r', '').replace('\n', ' / ')
               print(f"::notice title={title}::{message[:4500]}", flush=True)
 
-          for variant in ("SecureWebDownloadReplyTest", "RangeConsole", "RangeStdio"):
+          for variant in ("SecureWebDownloadReplyTest", "RangeHeaders"):
               binary = Path("diag/Release", variant + ".exe").resolve()
-              for size in (128, 16 * 1024 * 1024):
-                  request = {"method": "GET", "headers": [["Range", f"bytes=0-{size-1}"], ["If-Match", '"revision"'], ["Authorization", "Bearer fixture"], ["X-Test-Total", str(size)]]}
-                  proc = subprocess.run([str(binary), "--profile", "valid"], input=json.dumps(request).encode(), capture_output=True, timeout=50)
-                  try:
-                      result = json.loads(proc.stdout)
-                      count = len(base64.b64decode(result["body"], validate=True))
-                      answer = f"status {result['status']} decoded bytes {count}"
-                  except (KeyError, TypeError, ValueError):
-                      answer = "no parseable helper response"
-                  note(f"{variant} pipe {size}", f"exit {proc.returncode} stdout {len(proc.stdout)} stderr {len(proc.stderr)}; {answer}")
+              request = {"method": "GET", "headers": [["Range", "bytes=0-127"], ["If-Match", '"revision"'], ["Authorization", "Bearer fixture"], ["X-Test-Total", "128"]]}
+              for scenario in ("redirect", "unauthorized"):
+                  proc = subprocess.run([str(binary), "--profile", scenario], input=json.dumps(request).encode(), capture_output=True, timeout=30)
+                  result = json.loads(proc.stdout)
+                  note(f"{variant} direct {scenario}", f"exit {proc.returncode} status {result['status']} headers "+json.dumps(result["headers"]))
               log = Path(os.environ["RUNNER_TEMP"], variant + ".txt")
               proc = subprocess.run([str(binary), "-o", str(log)+",txt", "-v1"], stdin=subprocess.DEVNULL, capture_output=True, timeout=220)
               text = log.read_text(encoding="utf-8-sig", errors="replace") if log.is_file() else "missing QTest report"
               selected = [s.strip() for s in text.splitlines() if re.search(r"FAIL!|Actual\s*\(|Expected\s*\(|Loc:|range reply|Totals:|missing QTest|returned FALSE", s)]
               note(f"{variant} QTest exit {proc.returncode}", " / ".join(selected))
+              if variant == "RangeHeaders" and proc.returncode != 0:
+                  raise SystemExit(proc.returncode)
