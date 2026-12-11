@@ -1,0 +1,48 @@
+diff --git a/test/CMakeLists.txt b/test/CMakeLists.txt
+index fa04046767957f6d4886bdde44a4c2210f9a8fa2..05df9aaaed7fbdcc812b467ac13f6f74c9580d6d 100644
+--- a/test/CMakeLists.txt
++++ b/test/CMakeLists.txt
+@@ -307,7 +307,11 @@ if (WIN32)
+     target_link_libraries(SyncCfApiTest PRIVATE cldapi)
+     nextcloud_add_test(SecureWebCfApi)
+     target_link_libraries(SecureWebCfApiTest PRIVATE cldapi)
+-    add_dependencies(SecureWebCfApiTest SecureWebDownloadReplyTest)
++    add_custom_target(RunUpstreamCfApiForHydration
++        COMMAND python "${CMAKE_CURRENT_SOURCE_DIR}/verify-cfapi-diagnostic.py" "$<TARGET_FILE:SyncCfApiTest>"
++        DEPENDS SyncCfApiTest
++        VERBATIM)
++    add_dependencies(SecureWebCfApiTest SecureWebDownloadReplyTest RunUpstreamCfApiForHydration)
+ 	nextcloud_add_test(CfApiShellExtensionsIPC)
+     target_sources(CfApiShellExtensionsIPCTest PRIVATE "${CMAKE_SOURCE_DIR}/src/libsync/vfs/cfapi/shellext/thumbnailprovideripc.cpp" "${CMAKE_SOURCE_DIR}/src/libsync/vfs/cfapi/shellext/customstateprovideripc.cpp" "${CMAKE_SOURCE_DIR}/src/libsync/vfs/cfapi/shellext/ipccommon.cpp")
+ elseif(LINUX) # elseif(LINUX OR APPLE)
+diff --git a/test/verify-cfapi-diagnostic.py b/test/verify-cfapi-diagnostic.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4415ba750434cc1737f36dccf955977e2cd5990e
+--- /dev/null
++++ b/test/verify-cfapi-diagnostic.py
+@@ -0,0 +1,25 @@
++import os
++from pathlib import Path
++import subprocess
++import sys
++import xml.etree.ElementTree as ET
++
++target=Path(sys.argv[1]).resolve()
++output=Path(os.environ["RUNNER_TEMP"])/"updated-sync-cfapi.xml"
++output.unlink(missing_ok=True)
++result=subprocess.run([str(target),"-o",str(output)+",xml"],cwd=target.parent,timeout=300)
++suite=ET.parse(output).getroot()
++counts={}
++failures=[]
++for fn in suite.findall("TestFunction"):
++    for event in fn.findall("Incident"):
++        kind=event.get("type")
++        counts[kind]=counts.get(kind,0)+1
++        if kind in {"fail","xpass","bfail"}:
++            failures.append(fn.get("name")+"("+str(event.findtext("DataTag") or "")+")")
++summary=f"Existing SyncCfApiTest on the updated Windows stack returned {result.returncode}, incidents {counts}, failed cases {failures}."
++with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8") as stream:
++    stream.write(summary+"\n")
++if result.returncode or "pass" not in counts:
++    raise RuntimeError(summary)
++print(summary)
