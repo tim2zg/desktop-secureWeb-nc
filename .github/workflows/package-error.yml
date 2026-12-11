@@ -14,7 +14,7 @@ jobs:
         shell: python
         run: |
           import os, re, subprocess
-          cmd = ["gh", "run", "view", "48659416560", "--log-failed", "--repo", "tim2zg/desktop-secureWeb-nc", "--job", "149556082600"]
+          cmd = ["gh", "run", "view", "48787295179", "--log-failed", "--repo", "tim2zg/desktop-secureWeb-nc", "--job", "149990856032"]
           result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
           if result.returncode:
               detail = re.sub(r"https?://\S+|[A-Za-z0-9_-]{35,}", "[redacted]", result.stderr.decode(errors="replace")).strip()
@@ -23,20 +23,21 @@ jobs:
           raw = result.stdout.decode("utf-8-sig", errors="replace")
           raw = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", raw)
           lines = raw.splitlines()
-          actual = [i for i, line in enumerate(lines) if "Expected one Nextcloud installer" in line]
-          if actual:
-              lines = lines[actual[0]:]
-          cleaned = []
-          for entry in lines:
-              line = entry.split("\t", 2)[-1]
-              message = re.sub(r"^\S+Z\s+", "", line).strip()
-              if not message or message.startswith(("##[group]", "##[endgroup]", "env:", "$", "shell:")):
+          markers = re.compile(r"FAIL!|QFATAL|Test #[0-9]+:.*\*\*\*|[0-9]+ - .*\((Failed|Timeout|SEGFAULT)", re.I)
+          count = 0
+          for i, line in enumerate(lines):
+              if not markers.search(line):
                   continue
-              if "Authorization" in message or "Bearer " in message or "GH_TOKEN" in message:
-                  continue
-              message = re.sub(r"https?://\S+|[A-Za-z0-9_-]{40,}", "[redacted]", message)
-              cleaned.append(message.replace("%", "%25").replace("\r", "")[:450])
-          for chunk in range(0, 24, 4):
-              part = cleaned[-24:][chunk:chunk+4]
-              if part:
-                  print("::notice title=Packaging tail "+str(chunk)+"::"+" // ".join(part))
+              detail = []
+              for entry in lines[i:i+7]:
+                  msg = re.sub(r"^\S+Z\s+", "", entry.split("\t", 2)[-1]).strip()
+                  if ("FAIL!" not in msg and entry != line and not msg.startswith(("Actual ", "Expected ", "Loc:", "QFATAL", "Compared "))) or re.search(r"(authorization|bearer |token|password|cookie)", msg, re.I):
+                      continue
+                  msg = re.sub(r"https?://\S+|[A-Za-z0-9_-]{36,}", "[redacted]", msg)
+                  detail.append(msg.replace("%", "%25").replace("\r", "")[:300])
+              if detail:
+                  print("::notice title=CTest failure::" + " // ".join(detail))
+                  count += 1
+                  if count == 24:
+                      break
+          print("::notice title=CTest diagnostics::Matched " + str(count) + " failure records.")
