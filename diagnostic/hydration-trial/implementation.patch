@@ -297,7 +297,7 @@ index eb03095af..7d1200f74 100644
          Qt::BlockingQueuedConnection,
          &hydrationJobResult);
 diff --git a/src/libsync/vfs/cfapi/hydrationjob.cpp b/src/libsync/vfs/cfapi/hydrationjob.cpp
-index dc031176b..7a25a76d0 100644
+index dc031176b..8a22cea2c 100644
 --- a/src/libsync/vfs/cfapi/hydrationjob.cpp
 +++ b/src/libsync/vfs/cfapi/hydrationjob.cpp
 @@ -106,14 +106,21 @@ void OCC::HydrationJob::setE2eMangledName(const QString &e2eMangledName)
@@ -514,8 +514,8 @@ index dc031176b..7a25a76d0 100644
 -        break;
 -    case Error:
 -    case Cancelled:
-+        if (_isEncryptedFile) {
-+            // Dehydration needs the plaintext size after successful decryption.
++        if (!usesSecureWebRanges()) {
++            // Keep the size delivered to Windows, including after native decryption.
 +            record._fileSize = FileSystem::getSize(localPath() + folderPath());
 +        }
 +    } else {
