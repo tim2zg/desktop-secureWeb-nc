@@ -39,7 +39,8 @@ int rangeHelper(const QByteArray &scenario)
     }
     const auto range = requestHeaders.value("range");
     const auto match = QRegularExpression(QStringLiteral("^bytes=([0-9]+)-([0-9]+)$")).match(QString::fromLatin1(range));
-    if (request.value(QStringLiteral("method")).toString() != QStringLiteral("GET") || !match.hasMatch() || requestHeaders.value("if-match") != "\"revision\""
+    const auto expectedTag = scenario == "updated" ? QByteArrayLiteral("\"revised\"") : QByteArrayLiteral("\"revision\"");
+    if (request.value(QStringLiteral("method")).toString() != QStringLiteral("GET") || !match.hasMatch() || requestHeaders.value("if-match") != expectedTag
         || requestHeaders.value("authorization") != "Bearer fixture") {
         return 1;
     }
@@ -50,10 +51,13 @@ int rangeHelper(const QByteArray &scenario)
         return 1;
     }
 
-    auto bytes = fixtureBytes(start, end - start + 1);
+    if (scenario == "connection-lost" && start > 0) {
+        return 1;
+    }
+    auto bytes = fixtureBytes(start + (scenario == "updated" ? 1 : 0), end - start + 1);
     const auto wrongOffset = scenario == "wrong-range" ? 1 : 0;
     const auto contentRange = QStringLiteral("bytes %1-%2/%3").arg(start + wrongOffset).arg(end).arg(total);
-    const auto tag = scenario == "changed" && start > 0 ? QStringLiteral("\"revised\"") : QStringLiteral("\"revision\"");
+    const auto tag = scenario == "changed" && start > 0 ? QStringLiteral("\"revised\"") : QString::fromLatin1(expectedTag);
     const auto declaredSize = scenario == "wrong-length" ? bytes.size() + 1 : bytes.size();
     QJsonArray headers{QJsonArray{QStringLiteral("Content-Range"), contentRange},
                        QJsonArray{QStringLiteral("Content-Length"), QString::number(declaredSize)},
