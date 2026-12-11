@@ -52,11 +52,9 @@ int rangeHelper(const QByteArray &scenario)
         return 1;
     }
 
-    if (scenario == "offline" || (scenario == "connection-lost" && start > 0)) {
-        return 75;
-    }
-    if (scenario == "transient" && start > 0) {
-        const auto path = QByteArray::fromBase64(requestHeaders.value("x-test-log").toByteArray());
+    const auto log = requestHeaders.value("x-test-log");
+    if (!log.isEmpty() && (scenario != "transient" || start > 0)) {
+        const auto path = QByteArray::fromBase64(log.toByteArray());
         QFile attempts(QString::fromUtf8(path));
         if (!attempts.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::ExistingOnly)) {
             return 1;
@@ -66,9 +64,13 @@ int rangeHelper(const QByteArray &scenario)
         if (attempts.write(entry) != entry.size() || !attempts.flush()) {
             return 1;
         }
-        if (firstAttempt) {
+        if (scenario == "transient" && firstAttempt) {
             return 75;
         }
+    }
+    if (scenario == "offline" || (scenario == "connection-lost" && start > 0)
+        || (scenario == "tail-lost" && start == 2 * SecureWebDownloadReply::MaxChunkSize)) {
+        return 75;
     }
     auto bytes = fixtureBytes(start + (scenario == "updated" ? 1 : 0), end - start + 1);
     const auto wrongOffset = scenario == "wrong-range" ? 1 : 0;

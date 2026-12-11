@@ -50,21 +50,34 @@ private Q_SLOTS:
         const QByteArray original = "a255b603e0fcf79cfeeae62680d32a48c662a57cd085925a18daaf4a26bd3cb2";
         const QByteArray aligned = "6f65613c872f2877852052ee939fff19a63eb58ccd27577c4aab8998f6be961b";
         const QByteArray updated = "1178ef18b3afe641a2af7ea6889e3780ffb9a74322c05628dd7ddfd433790800";
-        QTest::addColumn<QString>("scenario");
+        const QByteArray first = "bytes=0-16777215\n";
+        const QByteArray second = "bytes=16777216-33554431\n";
+        const QByteArray tail = "bytes=33554432-33554554\n";
+        const QByteArray full = first + second + tail;
+        const QByteArray outage = first + second.repeated(3);
+        QTest::addColumn<QStringList>("scenarios");
         QTest::addColumn<qint64>("fileSize");
         QTest::addColumn<QByteArray>("digest");
-        QTest::newRow("fresh") << u"valid"_s << limit + 123 << original;
-        QTest::newRow("aligned") << u"valid"_s << limit + 4096 << aligned;
-        QTest::newRow("auto-retry") << u"transient"_s << limit + 123 << original;
-        QTest::newRow("interrupted") << u"connection-lost"_s << limit + 123 << original;
-        QTest::newRow("changed") << u"changed"_s << limit + 123 << updated;
+        QTest::addColumn<QByteArray>("expectedRanges");
+        QTest::newRow("fresh") << QStringList{u"valid"_s} << limit + 123 << original << full;
+        QTest::newRow("aligned") << QStringList{u"valid"_s} << limit + 4096 << aligned
+                                 << QByteArray(first + second + "bytes=33554432-33558527\n");
+        QTest::newRow("auto-retry") << QStringList{u"transient"_s} << limit + 123 << original << QByteArray(second + second + tail);
+        QTest::newRow("interrupted") << QStringList{u"connection-lost"_s, u"valid"_s} << limit + 123 << original
+                                     << QByteArray(outage + second + tail);
+        QTest::newRow("interrupted-again") << QStringList{u"connection-lost"_s, u"tail-lost"_s, u"valid"_s} << limit + 123 << original
+                                           << QByteArray(outage + second + tail.repeated(3) + tail);
+        QTest::newRow("changed") << QStringList{u"changed"_s, u"updated"_s} << limit + 123 << updated << QByteArray(first + second + full);
+        QTest::newRow("changed-on-reopen") << QStringList{u"connection-lost"_s, u"precondition"_s, u"updated"_s} << limit + 123 << updated
+                                           << QByteArray(outage + second + full);
     }
 
     void readsLargeOnlineOnlyFile()
     {
-        QFETCH(QString, scenario);
+        QFETCH(QStringList, scenarios);
         QFETCH(qint64, fileSize);
         QFETCH(QByteArray, digest);
+        QFETCH(QByteArray, expectedRanges);
         const auto name = u"large.bin"_s;
         FakeFolder folder{FileInfo{}};
         const auto vfs = QSharedPointer<Vfs>(createVfsFromPlugin(Vfs::WindowsCfApi).release());
@@ -85,8 +98,10 @@ private Q_SLOTS:
 
         const auto helper = QCoreApplication::applicationDirPath() + u"/SecureWebDownloadReplyTest.exe"_s;
         QVERIFY(QFileInfo::exists(helper));
+        QString scenario;
         QList<SecureWebDownloadInfo> downloads;
         qint64 verifiedBytes = 0;
+        bool dataReady = false;
         int rangeRequests = 0;
         QTemporaryFile attempts;
         QVERIFY(attempts.open());
@@ -106,6 +121,7 @@ private Q_SLOTS:
             fixtureRequest.setRawHeader("X-Test-Log", attempts.fileName().toUtf8().toBase64());
             auto *reply = new SecureWebDownloadReply(fixtureRequest, info.size, info.etag, scenario, this, helper);
             connect(reply, &QNetworkReply::requestSent, this, [&] { ++rangeRequests; });
+            connect(reply, &QIODevice::readyRead, this, [&] { dataReady = true; });
             connect(reply, &QNetworkReply::downloadProgress, this, [&](qint64 received, qint64) {
                 verifiedBytes = received;
             });
@@ -117,50 +133,51 @@ private Q_SLOTS:
         reader.setArguments({u"--hash-placeholder"_s, path});
         QSignalSpy readFinished(&reader, &QProcess::finished);
         QSignalSpy failures(vfs.get(), &Vfs::failureHydrating);
-        if (scenario == u"connection-lost"_s || scenario == u"changed"_s) {
+        while (!scenarios.isEmpty()) {
+            scenario = scenarios.takeFirst();
+            downloads.clear();
+            failures.clear();
+            verifiedBytes = 0;
+            dataReady = false;
             reader.start();
             QVERIFY(readFinished.wait(std::chrono::seconds(90)));
             QCOMPARE(reader.exitStatus(), QProcess::NormalExit);
-            QCOMPARE(reader.exitCode(), 1);
             QTRY_VERIFY_WITH_TIMEOUT(!vfs->isHydrating(), 10000);
             QVERIFY(folder.syncJournal().getFileRecord(name, &record));
+            QCOMPARE(downloads.size(), 1);
+            QCOMPARE(downloads.first().size, fileSize);
+            QCOMPARE(downloads.first().etag, scenario == u"updated"_s ? "revised" : "revision");
+            if (scenarios.isEmpty()) {
+                QCOMPARE(reader.exitCode(), 0);
+                QCOMPARE(verifiedBytes, fileSize);
+                QVERIFY(failures.isEmpty());
+                QCOMPARE(record._type, ItemTypeFile);
+                QCOMPARE(reader.readAllStandardOutput(), digest);
+                continue;
+            }
+
+            QCOMPARE(reader.exitCode(), 1);
             QVERIFY(record.isVirtualFile());
             QCOMPARE(record._etag, "revision");
             QCOMPARE(failures.size(), 1);
-            QCOMPARE(downloads.size(), 1);
-            QCOMPARE(downloads.first().size, fileSize);
-            QCOMPARE(downloads.first().etag, "revision");
-            QCOMPARE(verifiedBytes, SecureWebDownloadReply::MaxChunkSize);
-            if (scenario == u"changed"_s) {
+            if (scenario == u"precondition"_s) {
+                // The retry must validate the remote version before returning cached bytes.
+                QVERIFY(!dataReady);
+                QCOMPARE(verifiedBytes, 0);
+            } else {
+                QCOMPARE(verifiedBytes, scenario == u"tail-lost"_s ? 2 * SecureWebDownloadReply::MaxChunkSize : SecureWebDownloadReply::MaxChunkSize);
+            }
+            if (scenario == u"changed"_s || scenario == u"precondition"_s) {
                 QCOMPARE(failures.first().at(1).toInt(), 412);
                 folder.remoteModifier().setContents(name, 'R');
                 folder.remoteModifier().find(name)->etag = "revised";
                 QVERIFY(folder.syncOnce());
-                scenario = u"updated"_s;
-            } else {
-                scenario = u"valid"_s;
             }
         }
-
-        downloads.clear();
-        failures.clear();
-        reader.start();
-        QVERIFY(readFinished.wait(std::chrono::seconds(90)));
-        QCOMPARE(reader.exitStatus(), QProcess::NormalExit);
-        QCOMPARE(reader.exitCode(), 0);
-        QTRY_VERIFY_WITH_TIMEOUT(!vfs->isHydrating(), 10000);
-        QCOMPARE(downloads.size(), 1);
-        QCOMPARE(downloads.first().size, fileSize);
-        QCOMPARE(downloads.first().etag, scenario == u"updated"_s ? "revised" : "revision");
-        QCOMPARE(verifiedBytes, fileSize);
-        QVERIFY(failures.isEmpty());
-        QVERIFY(folder.syncJournal().getFileRecord(name, &record));
-        QCOMPARE(record._type, ItemTypeFile);
-        QCOMPARE(reader.readAllStandardOutput(), digest);
+        QVERIFY(attempts.open());
+        QCOMPARE(attempts.readAll(), expectedRanges);
         if (scenario == u"transient"_s) {
             QCOMPARE(rangeRequests, 4);
-            QVERIFY(attempts.open());
-            QCOMPARE(attempts.readAll(), "bytes=16777216-33554431\nbytes=16777216-33554431\nbytes=33554432-33554554\n");
         }
     }
 };
