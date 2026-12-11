@@ -1,0 +1,103 @@
+diff --git a/src/libsync/securewebdownloadreply.cpp b/src/libsync/securewebdownloadreply.cpp
+index 7c1019404..b1d0abbfa 100644
+--- a/src/libsync/securewebdownloadreply.cpp
++++ b/src/libsync/securewebdownloadreply.cpp
+@@ -103,11 +103,47 @@ void SecureWebDownloadReply::requestChunk()
+     connect(_chunk, &QNetworkReply::finished, this, &SecureWebDownloadReply::chunkFinished);
+ }
+ 
++bool SecureWebDownloadReply::scheduleRetry()
++{
++    constexpr int maxRetries = 2;
++    if (_retries >= maxRetries) {
++        return false;
++    }
++    const int status = _chunk->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
++    const bool unavailable = status == 408 || status == 429 || status == 502 || status == 503 || status == 504;
++    if (!unavailable && _chunk->error() != TemporaryNetworkFailureError && _chunk->error() != TimeoutError) {
++        return false;
++    }
++
++    int delaySeconds = _retries + 1;
++    const auto retryAfter = _chunk->headers().values(QHttpHeaders::WellKnownHeader::RetryAfter);
++    if (!retryAfter.isEmpty()) {
++        // Leave longer or ambiguous waits to the sync engine instead of
++        // tying up an open file or retrying ahead of the server's deadline.
++        bool ok = false;
++        const int seconds = retryAfter.front().toInt(&ok);
++        if (retryAfter.size() != 1 || !ok || seconds < 0 || seconds > 10) {
++            return false;
++        }
++        delaySeconds = qMax(delaySeconds, seconds);
++    }
++
++    // Only validated ranges advance _offset. Each new helper invocation
++    // seals a fresh request for the same bytes and strong ETag.
++    ++_retries;
++    discardChunk();
++    QTimer::singleShot(std::chrono::seconds(delaySeconds), Qt::PreciseTimer, this, &SecureWebDownloadReply::requestChunk);
++    return true;
++}
++
+ void SecureWebDownloadReply::chunkFinished()
+ {
+     const auto status = _chunk->attribute(QNetworkRequest::HttpStatusCodeAttribute);
+     const bool first = _offset == _start;
+     if (_chunk->error() != NoError) {
++        if (scheduleRetry()) {
++            return;
++        }
+         const auto error = _chunk->error();
+         const auto message = _chunk->errorString();
+         setAttribute(QNetworkRequest::HttpStatusCodeAttribute, status);
+@@ -150,6 +186,7 @@ void SecureWebDownloadReply::chunkFinished()
+         return;
+     }
+ 
++    _retries = 0;
+     _chunkReady = true;
+     _offset += length;
+     if (first) {
+diff --git a/src/libsync/securewebdownloadreply.h b/src/libsync/securewebdownloadreply.h
+index aa3476307..e28a11a1b 100644
+--- a/src/libsync/securewebdownloadreply.h
++++ b/src/libsync/securewebdownloadreply.h
+@@ -48,6 +48,7 @@ protected:
+ private:
+     void start();
+     void requestChunk();
++    [[nodiscard]] bool scheduleRetry();
+     void chunkFinished();
+     void discardChunk();
+     void fail(NetworkError error, const QString &message);
+@@ -58,6 +59,7 @@ private:
+     const QString _program;
+     qint64 _start = 0;
+     qint64 _offset = 0;
++    int _retries = 0;
+     SecureWebReply *_chunk = nullptr;
+     bool _chunkReady = false;
+ };
+diff --git a/src/libsync/securewebreply.cpp b/src/libsync/securewebreply.cpp
+index 3f86fa612..8af7883da 100644
+--- a/src/libsync/securewebreply.cpp
++++ b/src/libsync/securewebreply.cpp
+@@ -18,6 +18,7 @@ namespace OCC {
+ namespace {
+ constexpr qint64 MaxOutput = 48 * 1024 * 1024;
+ constexpr int TimeoutMs = 80000;
++constexpr int TemporaryFailureExitCode = 75; // EX_TEMPFAIL from secureweb-desktop-transport
+ 
+ bool isRedirect(int status)
+ {
+@@ -114,6 +115,10 @@ SecureWebReply::SecureWebReply(QNetworkAccessManager::Operation operation, const
+         });
+         connect(_process, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+             if (isFinished()) { return; }
++            if (status == QProcess::NormalExit && code == TemporaryFailureExitCode) {
++                fail(TemporaryNetworkFailureError, tr("The SecureWeb gateway is temporarily unavailable."));
++                return;
++            }
+             if (code != 0 || status != QProcess::NormalExit) {
+                 fail(UnknownNetworkError, QStringLiteral("SecureWeb encrypted request failed; check profile, session and service")); return;
+             }
