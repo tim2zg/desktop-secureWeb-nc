@@ -1,99 +1,43 @@
-name: Windows SecureWeb range diagnostics
+name: Read Windows packaging error
 on:
   push:
     branches: [ci/read-windows-package]
 permissions:
-  contents: read
+  actions: read
 jobs:
-  range:
-    runs-on: windows-2022
-    timeout-minutes: 20
-    env:
-      CRAFT_TARGET: windows-msvc2022_64-cl
+  package-error:
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 1
-          persist-credentials: false
-          ref: 60d78fb1a828746c778953188644d1ca217f1ed9
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.12'
-      - name: Restore exact release Craft dependencies
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            ${{ github.workspace }}\CraftMaster
-            ${{ github.workspace }}\craftmaster.ini
-            ${{ github.workspace }}\craft-clone
-            ${{ github.workspace }}\${{ env.CRAFT_TARGET }}
-          key: Windows-craft-v1-windows-msvc2022_64-cl-python-3.12-6e684481b778f177944642f588e6e6f3ed95f558-0a90cd063b15a90d52b20108f5f22cd2b7841cd6-d9829275a569d3cf83e42ad9c50140074d01dd9f
-          fail-on-cache-miss: true
-      - name: Rebuild baseline and unambiguous nested JSON header fixtures
+      - name: Read and redact the packaging failure
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: python
         run: |
-          import re
-          from pathlib import Path
-          path = Path("test/testsecurewebdownloadreply.cpp")
-          baseline = path.read_text()
-          variant = Path("test/header-variant") / path.name
-          variant.parent.mkdir()
-          candidate, count = re.subn(r'headers = QJsonArray\{(QJsonArray\{[^;]+?\})\};', r'headers = {}; headers.append(\1);', baseline)
-          assert count == 2
-          variant.write_text(candidate)
-          cmake = Path("secureweb-tests/CMakeLists.txt")
-          original = cmake.read_text()
-          target = original[original.index("add_executable(SecureWebDownloadReplyTest"):]
-          fixed = target.replace("SecureWebDownloadReplyTest", "RangeHeaders").replace("../test/testsecurewebdownloadreply.cpp", "../test/header-variant/testsecurewebdownloadreply.cpp")
-          cmake.write_text(original + "\n" + fixed + '''
-          foreach(tgt SecureWebDownloadReplyTest RangeHeaders)
-              set_target_properties(${tgt} PROPERTIES WIN32_EXECUTABLE TRUE)
-              if(TARGET Qt6::EntryPoint)
-                  target_link_libraries(${tgt} PRIVATE Qt6::EntryPoint)
-              endif()
-          endforeach()
-          ''')
-      - name: Build ranged reply tests
-        shell: pwsh
-        run: |
-          $prefix = Join-Path $env:GITHUB_WORKSPACE $env:CRAFT_TARGET
-          "$prefix\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-          $env:PATH = "$prefix\bin;$env:PATH"
-          function diagnosticBuild {
-              $output = & cmake @args 2>&1
-              $code = $LASTEXITCODE
-              $output | Write-Output
-              if ($code -ne 0) {
-                  $e = ($output | Select-Object -Last 18) -join ' / '
-                  Write-Host "::error title=Compiler::$e"
-                  exit $code
-              }
-          }
-          diagnosticBuild -S secureweb-tests -B diag -G "Visual Studio 17 2022" -A x64 "-DCMAKE_PREFIX_PATH=$prefix"
-          diagnosticBuild --build diag --config Release --target SecureWebDownloadReplyTest RangeHeaders --parallel 4
-      - name: Probe inherited pipes and capture QTest assertion results
-        shell: python
-        run: |
-          import base64, json, os, re, subprocess
-          from pathlib import Path
-
-          def note(title, message):
-              if re.search(r'bearer |password|gh_token|cookie', message, re.I):
-                  message = "[filtered]"
-              message = message.replace('%', '%25').replace('\r', '').replace('\n', ' / ')
-              print(f"::notice title={title}::{message[:4500]}", flush=True)
-
-          for variant in ("SecureWebDownloadReplyTest", "RangeHeaders"):
-              binary = Path("diag/Release", variant + ".exe").resolve()
-              request = {"method": "GET", "headers": [["Range", "bytes=0-127"], ["If-Match", '"revision"'], ["Authorization", "Bearer fixture"], ["X-Test-Total", "128"]]}
-              for scenario in ("redirect", "unauthorized"):
-                  proc = subprocess.run([str(binary), "--profile", scenario], input=json.dumps(request).encode(), capture_output=True, timeout=30)
-                  result = json.loads(proc.stdout)
-                  note(f"{variant} direct {scenario}", f"exit {proc.returncode} status {result['status']} headers "+json.dumps(result["headers"]))
-              log = Path(os.environ["RUNNER_TEMP"], variant + ".txt")
-              proc = subprocess.run([str(binary), "-o", str(log)+",txt", "-v1"], stdin=subprocess.DEVNULL, capture_output=True, timeout=220)
-              text = log.read_text(encoding="utf-8-sig", errors="replace") if log.is_file() else "missing QTest report"
-              selected = [s.strip() for s in text.splitlines() if re.search(r"FAIL!|Actual\s*\(|Expected\s*\(|Loc:|range reply|Totals:|missing QTest|returned FALSE", s)]
-              note(f"{variant} QTest exit {proc.returncode}", " / ".join(selected))
-              if variant == "RangeHeaders" and proc.returncode != 0:
-                  raise SystemExit(proc.returncode)
+          import os, re, subprocess
+          cmd = ["gh", "run", "view", "48794903265", "--log-failed", "--repo", "tim2zg/desktop-secureWeb-nc", "--job", "150017359775"]
+          result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+          if result.returncode:
+              detail = re.sub(r"https?://\S+|[A-Za-z0-9_-]{35,}", "[redacted]", result.stderr.decode(errors="replace")).strip()
+              print("::error title=Log reader::" + detail.replace("%", "%25").replace("\n", " ")[:360])
+              raise SystemExit(result.returncode)
+          raw = result.stdout.decode("utf-8-sig", errors="replace")
+          raw = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", raw)
+          lines = raw.splitlines()
+          markers = re.compile(r"FAIL!|QFATAL|Test #[0-9]+:.*\*\*\*|[0-9]+ - .*\((Failed|Timeout|SEGFAULT)", re.I)
+          count = 0
+          for i, line in enumerate(lines):
+              if not markers.search(line):
+                  continue
+              detail = []
+              for entry in lines[i:i+7]:
+                  msg = re.sub(r"^\S+Z\s+", "", entry.split("\t", 2)[-1]).strip()
+                  if ("FAIL!" not in msg and entry != line and not msg.startswith(("Actual ", "Expected ", "Loc:", "QFATAL", "Compared "))) or re.search(r"(authorization|bearer |token|password|cookie)", msg, re.I):
+                      continue
+                  msg = re.sub(r"https?://\S+|[A-Za-z0-9_-]{36,}", "[redacted]", msg)
+                  detail.append(msg.replace("%", "%25").replace("\r", "")[:300])
+              if detail:
+                  print("::notice title=CTest failure::" + " // ".join(detail))
+                  count += 1
+                  if count == 24:
+                      break
+          print("::notice title=CTest diagnostics::Matched " + str(count) + " failure records.")
