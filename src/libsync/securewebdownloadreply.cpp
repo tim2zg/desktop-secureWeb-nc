@@ -84,6 +84,20 @@ void SecureWebDownloadReply::start()
         }
     }
     _offset = _start;
+    _requestedOffset = _start;
+    const auto info = request().attribute(SecureWebDownloadInfo::RequestAttribute).value<SecureWebDownloadInfo>();
+    if (ranges.isEmpty() && !info.fileId.isEmpty()) {
+        if (const auto prefix = info.prefix.toStrongRef()) {
+            prefix->select(url(), info.fileId, _etag, _size);
+            _prefix = prefix;
+            const auto saved = prefix->size();
+            if (saved >= 0 && saved < _size && saved % MaxChunkSize == 0) {
+                _requestedOffset = saved;
+            } else {
+                prefix->clear();
+            }
+        }
+    }
     requestChunk();
 }
 
@@ -92,9 +106,9 @@ void SecureWebDownloadReply::requestChunk()
     if (isFinished()) {
         return;
     }
-    const auto length = qMin(MaxChunkSize, _size - _offset);
+    const auto length = qMin(MaxChunkSize, _size - _requestedOffset);
     QNetworkRequest chunkRequest(request());
-    chunkRequest.setRawHeader("Range", "bytes=" + QByteArray::number(_offset) + '-' + QByteArray::number(_offset + length - 1));
+    chunkRequest.setRawHeader("Range", "bytes=" + QByteArray::number(_requestedOffset) + '-' + QByteArray::number(_requestedOffset + length - 1));
     chunkRequest.setRawHeader("If-Match", _etag);
     chunkRequest.setRawHeader("If-Range", {});
     chunkRequest.setRawHeader("Accept-Encoding", "identity");
@@ -103,15 +117,17 @@ void SecureWebDownloadReply::requestChunk()
     connect(_chunk, &QNetworkReply::finished, this, &SecureWebDownloadReply::chunkFinished);
 }
 
+bool SecureWebDownloadReply::isTemporaryFailure() const
+{
+    const auto status = _chunk->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    return status == 408 || status == 429 || status == 502 || status == 503 || status == 504 || _chunk->error() == TemporaryNetworkFailureError
+        || _chunk->error() == TimeoutError;
+}
+
 bool SecureWebDownloadReply::scheduleRetry()
 {
     constexpr int maxRetries = 2;
-    if (_retries >= maxRetries) {
-        return false;
-    }
-    const int status = _chunk->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const bool unavailable = status == 408 || status == 429 || status == 502 || status == 503 || status == 504;
-    if (!unavailable && _chunk->error() != TemporaryNetworkFailureError && _chunk->error() != TimeoutError) {
+    if (_retries >= maxRetries || !isTemporaryFailure()) {
         return false;
     }
 
@@ -139,10 +155,14 @@ bool SecureWebDownloadReply::scheduleRetry()
 void SecureWebDownloadReply::chunkFinished()
 {
     const auto status = _chunk->attribute(QNetworkRequest::HttpStatusCodeAttribute);
-    const bool first = _offset == _start;
+    const bool first = !_headersSent;
     if (_chunk->error() != NoError) {
         if (scheduleRetry()) {
             return;
+        }
+        if (isTemporaryFailure()) {
+            // The provider keeps this prefix for the next open.
+            _prefix.clear();
         }
         const auto error = _chunk->error();
         const auto message = _chunk->errorString();
@@ -166,14 +186,14 @@ void SecureWebDownloadReply::chunkFinished()
         return;
     }
 
-    const auto length = qMin(MaxChunkSize, _size - _offset);
+    const auto length = qMin(MaxChunkSize, _size - _requestedOffset);
     auto headers = _chunk->headers();
     const auto ranges = headers.values(QHttpHeaders::WellKnownHeader::ContentRange);
     const auto tags = headers.values(QHttpHeaders::WellKnownHeader::ETag);
     const auto lengths = headers.values(QHttpHeaders::WellKnownHeader::ContentLength);
     const auto encoding = headers.value(QHttpHeaders::WellKnownHeader::ContentEncoding);
-    if (status.toInt() != 206 || ranges.size() != 1 || ranges.front() != contentRange(_offset, _offset + length - 1, _size) || tags.size() != 1
-        || lengths.size() > 1 || (!lengths.isEmpty() && lengths.front() != QByteArray::number(length))
+    if (status.toInt() != 206 || ranges.size() != 1 || ranges.front() != contentRange(_requestedOffset, _requestedOffset + length - 1, _size)
+        || tags.size() != 1 || lengths.size() > 1 || (!lengths.isEmpty() && lengths.front() != QByteArray::number(length))
         || (!encoding.isEmpty() && encoding.compare("identity", Qt::CaseInsensitive) != 0) || _chunk->bytesAvailable() != length) {
         fail(ProtocolFailure, tr("The SecureWeb download no longer matches the expected file or byte range."));
         return;
@@ -187,8 +207,6 @@ void SecureWebDownloadReply::chunkFinished()
     }
 
     _retries = 0;
-    _chunkReady = true;
-    _offset += length;
     if (first) {
         // Present a single logical response to the sync engine. Keep the
         // validated HTTP ETag, including when an OC-ETag is also present.
@@ -203,10 +221,43 @@ void SecureWebDownloadReply::chunkFinished()
         }
         setHeaders(std::move(headers));
         setAttribute(QNetworkRequest::HttpStatusCodeAttribute, resumed ? 206 : 200);
+        _headersSent = true;
         Q_EMIT metaDataChanged();
     }
+    deliverRange();
+}
+
+void SecureWebDownloadReply::deliverRange()
+{
     if (isFinished()) {
         return;
+    }
+    // First validate the missing range with the server. Keep it private
+    // until the reader has consumed the authenticated local prefix.
+    const auto prefix = _prefix.toStrongRef();
+    if (_offset < _requestedOffset) {
+        const auto data = prefix ? prefix->readRange(_offset) : QByteArray{};
+        if (data.size() != MaxChunkSize) {
+            // A lost or damaged checkpoint must never create a hole.
+            if (prefix) {
+                prefix->clear();
+            }
+            _prefix.clear();
+            discardChunk();
+            _requestedOffset = _offset;
+            requestChunk();
+            return;
+        }
+        _replay.setData(data);
+        _replay.open(QIODevice::ReadOnly);
+        _offset += data.size();
+    } else {
+        const auto length = _chunk->bytesAvailable();
+        if (prefix && _offset + length < _size) {
+            prefix->appendRange(_offset, _chunk->responseBody());
+        }
+        _chunkReady = true;
+        _offset += length;
     }
     Q_EMIT downloadProgress(_offset - _start, _size - _start);
     if (isFinished()) {
@@ -214,6 +265,9 @@ void SecureWebDownloadReply::chunkFinished()
     }
     Q_EMIT readyRead();
     if (!isFinished() && _offset == _size) {
+        if (prefix) {
+            prefix->clear();
+        }
         setFinished(true);
         Q_EMIT finished();
     }
@@ -221,11 +275,20 @@ void SecureWebDownloadReply::chunkFinished()
 
 qint64 SecureWebDownloadReply::bytesAvailable() const
 {
-    return (_chunkReady ? _chunk->bytesAvailable() : 0) + QNetworkReply::bytesAvailable();
+    return (_chunkReady ? _chunk->bytesAvailable() : _replay.bytesAvailable()) + QNetworkReply::bytesAvailable();
 }
 
 qint64 SecureWebDownloadReply::readData(char *data, qint64 maxSize)
 {
+    if (_replay.isOpen()) {
+        const auto count = _replay.read(data, maxSize);
+        if (_replay.atEnd()) {
+            _replay.close();
+            _replay.setData({});
+            QTimer::singleShot(0, this, &SecureWebDownloadReply::deliverRange);
+        }
+        return count;
+    }
     if (!_chunkReady) {
         return isFinished() ? -1 : 0;
     }
@@ -235,6 +298,7 @@ qint64 SecureWebDownloadReply::readData(char *data, qint64 maxSize)
         // Start a new request only when the reader has consumed the current
         // range, including when the reader is throttled by the sync engine.
         if (_offset < _size) {
+            _requestedOffset = _offset;
             QTimer::singleShot(0, this, &SecureWebDownloadReply::requestChunk);
         }
     }
@@ -259,6 +323,11 @@ void SecureWebDownloadReply::fail(NetworkError error, const QString &message)
         return;
     }
     setFinished(true);
+    if (const auto prefix = _prefix.toStrongRef()) {
+        prefix->clear();
+    }
+    _replay.close();
+    _replay.setData({});
     discardChunk();
     setError(error, message);
     Q_EMIT errorOccurred(error);

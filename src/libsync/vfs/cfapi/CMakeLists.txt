@@ -8,6 +8,8 @@ if (WIN32)
         cfapiwrapper.cpp
         hydrationjob.h
         hydrationjob.cpp
+        hydrationprefix.h
+        hydrationprefix.cpp
         vfs_cfapi.h
         vfs_cfapi.cpp
     )

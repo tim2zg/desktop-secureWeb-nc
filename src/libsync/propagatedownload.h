@@ -115,9 +115,9 @@ public:
 
     [[nodiscard]] qint64 decompressionThresholdBase() const { return _decompressionThresholdBase; }
     void setDecompressionThresholdBase(qint64 decompressionThresholdBase) { _decompressionThresholdBase = decompressionThresholdBase; }
-    void setSecureWebDownloadInfo(qint64 size, const QByteArray &etag)
+    void setSecureWebDownloadInfo(qint64 size, const QByteArray &etag, const QByteArray &fileId = {}, const QWeakPointer<SecureWebDownloadPrefix> &prefix = {})
     {
-        _secureWebDownloadInfo = {size, etag};
+        _secureWebDownloadInfo = {size, etag, fileId, prefix};
     }
 
 protected:

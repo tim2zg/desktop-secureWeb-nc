@@ -14,6 +14,8 @@
 
 namespace
 {
+using namespace Qt::StringLiterals;
+using OCC::SecureWebDownloadInfo;
 using OCC::SecureWebDownloadReply;
 
 QByteArray fixtureBytes(qint64 offset, qint64 length)
@@ -128,12 +130,88 @@ QNetworkRequest fixtureRequest(qint64 size, qint64 resume = 0)
     }
     return request;
 }
+
+class SavedRange final : public OCC::SecureWebDownloadPrefix
+{
+public:
+    [[nodiscard]] qint64 size() const override
+    {
+        return _bytes.size();
+    }
+    [[nodiscard]] QByteArray readRange(qint64 offset) override
+    {
+        return readable && offset == 0 ? _bytes : QByteArray{};
+    }
+    void appendRange(qint64 offset, const QByteArray &data) override
+    {
+        if (offset == 0) {
+            _bytes = data;
+        }
+    }
+    void clear() override
+    {
+        _bytes.clear();
+    }
+    bool readable = true;
+
+private:
+    QByteArray _bytes;
+};
 }
 
 class TestSecureWebDownloadReply : public QObject
 {
     Q_OBJECT
 private Q_SLOTS:
+    void reopensWithVerifiedPrefix_data()
+    {
+        QTest::addColumn<QString>("scenario");
+        QTest::addColumn<QByteArray>("fileId");
+        QTest::addColumn<bool>("readable");
+        QTest::addColumn<int>("requests");
+        QTest::newRow("resume") << u"valid"_s << "original"_ba << true << 1;
+        QTest::newRow("different-file-same-tag") << u"valid"_s << "different"_ba << true << 2;
+        QTest::newRow("damaged-prefix") << u"valid"_s << "original"_ba << false << 3;
+        QTest::newRow("access-revoked") << u"unauthorized"_s << "original"_ba << true << 1;
+    }
+
+    void reopensWithVerifiedPrefix()
+    {
+        QFETCH(QString, scenario);
+        QFETCH(QByteArray, fileId);
+        QFETCH(bool, readable);
+        QFETCH(int, requests);
+        constexpr auto total = SecureWebDownloadReply::MaxChunkSize + 123;
+        auto request = fixtureRequest(total);
+        auto saved = QSharedPointer<SavedRange>::create();
+        saved->select(request.url(), "original", "\"revision\"", total);
+        saved->appendRange(0, fixtureBytes(0, SecureWebDownloadReply::MaxChunkSize));
+        saved->readable = readable;
+        const SecureWebDownloadInfo info{total, "revision", fileId, saved.toWeakRef()};
+        request.setAttribute(SecureWebDownloadInfo::RequestAttribute, QVariant::fromValue(info));
+        SecureWebDownloadReply reply(request, total, info.etag, scenario, nullptr, QCoreApplication::applicationFilePath());
+        QSignalSpy sent(&reply, &QNetworkReply::requestSent);
+        QSignalSpy metadata(&reply, &QNetworkReply::metaDataChanged);
+        QSignalSpy done(&reply, &QNetworkReply::finished);
+        QByteArray received;
+        connect(&reply, &QIODevice::readyRead, this, [&] {
+            received += reply.readAll();
+        });
+        QVERIFY(done.wait(std::chrono::seconds(90)));
+        QCOMPARE(sent.size(), requests);
+        QCOMPARE(metadata.size(), 1);
+        QCOMPARE(saved->size(), 0);
+        if (scenario == u"unauthorized"_s) {
+            QCOMPARE(reply.error(), QNetworkReply::AuthenticationRequiredError);
+            QVERIFY(received.isEmpty());
+        } else {
+            QCOMPARE(reply.error(), QNetworkReply::NoError);
+            QCOMPARE(reply.attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt(), 200);
+            QCOMPARE(reply.rawHeader("Content-Length").toLongLong(), total);
+            QCOMPARE(received, fixtureBytes(0, total));
+        }
+    }
+
     void retriesOnlyTheMissingRange()
     {
         QTemporaryFile attempts;

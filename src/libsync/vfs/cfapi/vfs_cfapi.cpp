@@ -7,6 +7,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QTimer>
 
 #include "cfapiwrapper.h"
 #include "common/filesystembase.h"
@@ -14,6 +15,7 @@
 #include "config.h"
 #include "filesystem.h"
 #include "hydrationjob.h"
+#include "hydrationprefix.h"
 #include "syncfileitem.h"
 
 #include <cfapi.h>
@@ -102,6 +104,9 @@ class VfsCfApiPrivate
 {
 public:
     QList<HydrationJob *> hydrationJobs;
+    QSharedPointer<HydrationPrefix> prefix;
+    HydrationJob *prefixOwner = nullptr;
+    QTimer *prefixExpiry = nullptr;
     CF_CONNECTION_KEY connectionKey = {};
 };
 
@@ -109,6 +114,11 @@ VfsCfApi::VfsCfApi(QObject *parent)
     : Vfs(parent)
     , d(new VfsCfApiPrivate)
 {
+    d->prefixExpiry = new QTimer(this);
+    d->prefixExpiry->setSingleShot(true);
+    connect(d->prefixExpiry, &QTimer::timeout, this, [this] {
+        d->prefix.reset();
+    });
 }
 
 VfsCfApi::~VfsCfApi() = default;
@@ -151,6 +161,9 @@ void VfsCfApi::startImpl(const VfsSetupParams &params)
 
 void VfsCfApi::stop()
 {
+    d->prefixExpiry->stop();
+    d->prefix.reset();
+    d->prefixOwner = nullptr;
     if (d->connectionKey.Internal != 0) {
         const auto result = cfapi::disconnectSyncRoot(std::move(d->connectionKey));
         if (!result) {
@@ -531,6 +544,17 @@ void VfsCfApi::scheduleHydrationJob(const QString &requestId, const QString &fol
         Q_EMIT hydrationRequestFailed(requestId);
         return;
     }
+    // Keep one bounded checkpoint per sync root. Concurrent reads can
+    // still hydrate other files without competing for the same storage.
+    if (job->usesSecureWebRanges() && !record._fileId.isEmpty() && !d->prefixOwner) {
+        d->prefixExpiry->stop();
+        if (!d->prefix) {
+            d->prefix = QSharedPointer<HydrationPrefix>::create();
+        }
+        d->prefix->reserveDestinationSpace(params().filesystemPath, record._fileSize);
+        d->prefixOwner = job;
+        job->setDownloadPrefix(d->prefix.toWeakRef());
+    }
     if (d->hydrationJobs.isEmpty()) {
         Q_EMIT beginHydrating();
     }
@@ -558,6 +582,14 @@ int VfsCfApi::finalizeHydrationJob(const QString &requestId, bool dataTransferSu
     // If found, finalize it
     if (hydrationJob) {
         hydrationJob->finalize(this, dataTransferSucceeded);
+        if (d->prefixOwner == hydrationJob) {
+            d->prefixOwner = nullptr;
+            if (hydrationJob->status() == HydrationJob::Error && d->prefix->size() > 0) {
+                d->prefixExpiry->start(std::chrono::minutes(15));
+            } else {
+                d->prefix.reset();
+            }
+        }
         d->hydrationJobs.removeAll(hydrationJob);
         hydrationJob->deleteLater();
         if (d->hydrationJobs.isEmpty()) {

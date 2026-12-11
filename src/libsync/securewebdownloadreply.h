@@ -6,8 +6,39 @@
 
 #include "securewebreply.h"
 
+#include <QBuffer>
+#include <QWeakPointer>
+
 namespace OCC
 {
+
+/** Storage owned by a virtual file provider for complete, validated ranges. */
+class SecureWebDownloadPrefix
+{
+public:
+    virtual ~SecureWebDownloadPrefix() = default;
+    [[nodiscard]] virtual qint64 size() const = 0;
+    [[nodiscard]] virtual QByteArray readRange(qint64 offset) = 0;
+    virtual void appendRange(qint64 offset, const QByteArray &data) = 0;
+    virtual void clear() = 0;
+
+    void select(const QUrl &url, const QByteArray &fileId, const QByteArray &etag, qint64 size)
+    {
+        if (_url != url || _fileId != fileId || _etag != etag || _size != size) {
+            clear();
+            _url = url;
+            _fileId = fileId;
+            _etag = etag;
+            _size = size;
+        }
+    }
+
+private:
+    QUrl _url;
+    QByteArray _fileId;
+    QByteArray _etag;
+    qint64 _size = -1;
+};
 
 struct SecureWebDownloadInfo {
     static constexpr auto RequestAttribute = static_cast<QNetworkRequest::Attribute>(QNetworkRequest::User + 2);
@@ -19,6 +50,8 @@ struct SecureWebDownloadInfo {
 
     qint64 size = -1;
     QByteArray etag;
+    QByteArray fileId;
+    QWeakPointer<SecureWebDownloadPrefix> prefix;
 };
 
 /** Exposes a series of validated SecureWeb range responses as one download. */
@@ -48,6 +81,8 @@ protected:
 private:
     void start();
     void requestChunk();
+    void deliverRange();
+    [[nodiscard]] bool isTemporaryFailure() const;
     [[nodiscard]] bool scheduleRetry();
     void chunkFinished();
     void discardChunk();
@@ -59,6 +94,10 @@ private:
     const QString _program;
     qint64 _start = 0;
     qint64 _offset = 0;
+    qint64 _requestedOffset = 0;
+    QWeakPointer<SecureWebDownloadPrefix> _prefix;
+    QBuffer _replay;
+    bool _headersSent = false;
     int _retries = 0;
     SecureWebReply *_chunk = nullptr;
     bool _chunkReady = false;

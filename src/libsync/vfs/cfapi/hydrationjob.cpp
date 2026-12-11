@@ -113,6 +113,11 @@ void OCC::HydrationJob::setFileMetadata(const SyncJournalFileRecord &record)
     _fileId = record._fileId;
 }
 
+void OCC::HydrationJob::setDownloadPrefix(const QWeakPointer<SecureWebDownloadPrefix> &prefix)
+{
+    _prefix = prefix;
+}
+
 bool OCC::HydrationJob::matchesPlaceholder(const SyncJournalFileRecord &record) const
 {
     return record.isValid() && record.isVirtualFile() && record._fileId == _fileId && record._etag == _etag && record._fileSize == _fileTotalSize;
@@ -345,7 +350,7 @@ void OCC::HydrationJob::handleNewConnection()
     qCInfo(lcHydration) << "Got new connection starting GETFileJob" << _requestId << _folderPath;
     _job = new GETFileJob(_account, Utility::trailingSlashPath(_remoteSyncRootPath) + _folderPath, _transferDataSocket, {}, {}, 0, this);
     if (usesSecureWebRanges()) {
-        _job->setSecureWebDownloadInfo(_fileTotalSize, _etag);
+        _job->setSecureWebDownloadInfo(_fileTotalSize, _etag, _fileId, _prefix);
         _job->setExpectedContentLength(_fileTotalSize);
         _job->setPendingWriteLimit(SecureWebDownloadReply::MaxChunkSize);
     }

@@ -20,6 +20,10 @@ public:
         const QString &profile, QObject *parent, const QString &program = {});
     /** @brief Returns the profile selected when the network layer first starts. */
     static QString profilePath();
+    [[nodiscard]] const QByteArray &responseBody() const
+    {
+        return _body;
+    }
     void abort() override;
     qint64 bytesAvailable() const override;
     bool isSequential() const override { return true; }

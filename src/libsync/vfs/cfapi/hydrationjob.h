@@ -14,6 +14,7 @@ class QLocalSocket;
 namespace OCC {
 class EncryptedFolderMetadataHandler;
 class GETFileJob;
+class SecureWebDownloadPrefix;
 class SyncJournalDb;
 class SyncJournalFileRecord;
 class VfsCfApi;
@@ -62,6 +63,7 @@ public:
     void setE2eMangledName(const QString &e2eMangledName);
 
     void setFileMetadata(const SyncJournalFileRecord &record);
+    void setDownloadPrefix(const QWeakPointer<SecureWebDownloadPrefix> &prefix);
     [[nodiscard]] bool usesSecureWebRanges() const;
 
     Status status() const;
@@ -105,6 +107,7 @@ private:
     qint64 _fileTotalSize = -1;
     QByteArray _etag;
     QByteArray _fileId;
+    QWeakPointer<SecureWebDownloadPrefix> _prefix;
 
     QLocalServer *_transferDataServer = nullptr;
     QLocalSocket *_transferDataSocket = nullptr;

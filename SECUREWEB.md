@@ -56,10 +56,19 @@ files** when setting up the sync folder.
 Double-click an online-only file in File Explorer to download and open it.
 For a file already on disk, use **Free up local space** in its context menu
 to make it online-only again.
-If Windows reports a failed read after the retries, restore the connection
-and reopen the file. This starts a fresh download for that placeholder.
-If the file changed on the server, let Nextcloud refresh its metadata
-before reopening it.
+
+**After a longer outage on Windows**, keep Nextcloud running, reconnect and
+reopen the same file within 15 minutes. The client requests the first missing
+range. It checks your access, the file size and the server's ETag before
+returning any saved bytes to Windows. If the file changed, let Nextcloud
+refresh its metadata, then reopen it to download the new version.
+
+Each sync folder can keep the first 1 GiB of one interrupted download in
+complete, encrypted 16 MiB ranges. The key stays in memory. Opening a different
+large online-only file can replace that saved copy. Completion, cancellation,
+expiry or quitting Nextcloud clears it. With limited disk space the client
+can save fewer ranges. If the saved data is missing or damaged, the client
+fetches the required bytes from the server.
 
 The server must return HTTP 206 with the requested byte range and a strong
 ETag. Files of unknown size and files in Nextcloud end-to-end encrypted folders
@@ -92,8 +101,8 @@ ctest --test-dir build/secureweb-tests --output-on-failure
 
 The full Windows build also has a `SecureWebCfApiTest` suite. From its build
 directory, run `ctest -R '^SecureWebCfApiTest$' --output-on-failure` to check
-opening large NTFS placeholders, automatic recovery within the same read
-and reopening after a failed transfer.
+opening large NTFS placeholders, automatic retries, repeated interruptions
+and a file replacement between opens.
 
 For an end-to-end run against a test Nextcloud account, give the test the
 matching helper and profile paths via `SECUREWEB_TEST_HELPER` and

@@ -33,6 +33,8 @@ notes="$bundle/notes.md"
 cat > "$notes" <<EOF
 Both desktop packages include the matching SecureWeb helper. Large downloads
 automatically retry a missing range after a brief network interruption.
+On Windows, keep Nextcloud running and reopen an interrupted online-only file
+within 15 minutes to reuse up to 1 GiB of verified data.
 
 [Windows installer](https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$windows_asset) · [Linux AppImage](https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$linux_asset) · [SHA-256 checksums](https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/SHA256SUMS.txt)
 

@@ -60,11 +60,9 @@ private Q_SLOTS:
         QTest::addColumn<QByteArray>("digest");
         QTest::addColumn<QByteArray>("expectedRanges");
         QTest::newRow("fresh") << QStringList{u"valid"_s} << limit + 123 << original << full;
-        QTest::newRow("aligned") << QStringList{u"valid"_s} << limit + 4096 << aligned
-                                 << QByteArray(first + second + "bytes=33554432-33558527\n");
+        QTest::newRow("aligned") << QStringList{u"valid"_s} << limit + 4096 << aligned << QByteArray(first + second + "bytes=33554432-33558527\n");
         QTest::newRow("auto-retry") << QStringList{u"transient"_s} << limit + 123 << original << QByteArray(second + second + tail);
-        QTest::newRow("interrupted") << QStringList{u"connection-lost"_s, u"valid"_s} << limit + 123 << original
-                                     << QByteArray(outage + second + tail);
+        QTest::newRow("interrupted") << QStringList{u"connection-lost"_s, u"valid"_s} << limit + 123 << original << QByteArray(outage + second + tail);
         QTest::newRow("interrupted-again") << QStringList{u"connection-lost"_s, u"tail-lost"_s, u"valid"_s} << limit + 123 << original
                                            << QByteArray(outage + second + tail.repeated(3) + tail);
         QTest::newRow("changed") << QStringList{u"changed"_s, u"updated"_s} << limit + 123 << updated << QByteArray(first + second + full);
@@ -121,7 +119,9 @@ private Q_SLOTS:
             fixtureRequest.setRawHeader("X-Test-Log", attempts.fileName().toUtf8().toBase64());
             auto *reply = new SecureWebDownloadReply(fixtureRequest, info.size, info.etag, scenario, this, helper);
             connect(reply, &QNetworkReply::requestSent, this, [&] { ++rangeRequests; });
-            connect(reply, &QIODevice::readyRead, this, [&] { dataReady = true; });
+            connect(reply, &QIODevice::readyRead, this, [&] {
+                dataReady = true;
+            });
             connect(reply, &QNetworkReply::downloadProgress, this, [&](qint64 received, qint64) {
                 verifiedBytes = received;
             });
