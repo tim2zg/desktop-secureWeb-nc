@@ -14,10 +14,10 @@ index 813975e2d..fa0404676 100644
  elseif(LINUX) # elseif(LINUX OR APPLE)
 diff --git a/test/testsecurewebcfapi.cpp b/test/testsecurewebcfapi.cpp
 new file mode 100644
-index 000000000..6c34c2d54
+index 000000000..5197cc50a
 --- /dev/null
 +++ b/test/testsecurewebcfapi.cpp
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,158 @@
 +/*
 + * SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
 + * SPDX-License-Identifier: GPL-2.0-or-later
@@ -38,15 +38,13 @@ index 000000000..6c34c2d54
 +
 +namespace
 +{
-+constexpr qint64 fileSize = 32 * 1024 * 1024 + 123;
-+
 +// Windows prevents the registered sync provider from implicitly hydrating its
 +// own files. Run the read in another process, as when a user opens the file.
 +int hashPlaceholder(const QString &path)
 +{
 +    QFile file(path);
 +    QCryptographicHash hash(QCryptographicHash::Sha256);
-+    if (!file.open(QIODevice::ReadOnly) || !hash.addData(&file) || file.error() != QFileDevice::NoError || file.pos() != fileSize) {
++    if (!file.open(QIODevice::ReadOnly) || !hash.addData(&file) || file.error() != QFileDevice::NoError || file.pos() != file.size()) {
 +        return 1;
 +    }
 +    const auto digest = hash.result().toHex();
@@ -66,15 +64,25 @@ index 000000000..6c34c2d54
 +
 +    void readsLargeOnlineOnlyFile_data()
 +    {
++        constexpr qint64 limit = 32 * 1024 * 1024;
++        // SHA-256 of a fixture whose byte i is (i + version offset) modulo 251.
++        const QByteArray original = "a255b603e0fcf79cfeeae62680d32a48c662a57cd085925a18daaf4a26bd3cb2";
++        const QByteArray aligned = "6f65613c872f2877852052ee939fff19a63eb58ccd27577c4aab8998f6be961b";
++        const QByteArray updated = "1178ef18b3afe641a2af7ea6889e3780ffb9a74322c05628dd7ddfd433790800";
 +        QTest::addColumn<QString>("scenario");
-+        QTest::newRow("fresh") << u"valid"_s;
-+        QTest::newRow("interrupted") << u"connection-lost"_s;
-+        QTest::newRow("changed") << u"changed"_s;
++        QTest::addColumn<qint64>("fileSize");
++        QTest::addColumn<QByteArray>("digest");
++        QTest::newRow("fresh") << u"valid"_s << limit + 123 << original;
++        QTest::newRow("aligned") << u"valid"_s << limit + 4096 << aligned;
++        QTest::newRow("interrupted") << u"connection-lost"_s << limit + 123 << original;
++        QTest::newRow("changed") << u"changed"_s << limit + 123 << updated;
 +    }
 +
 +    void readsLargeOnlineOnlyFile()
 +    {
 +        QFETCH(QString, scenario);
++        QFETCH(qint64, fileSize);
++        QFETCH(QByteArray, digest);
 +        const auto name = u"large.bin"_s;
 +        FakeFolder folder{FileInfo{}};
 +        const auto vfs = QSharedPointer<Vfs>(createVfsFromPlugin(Vfs::WindowsCfApi).release());
@@ -153,10 +161,7 @@ index 000000000..6c34c2d54
 +        QVERIFY(failures.isEmpty());
 +        QVERIFY(folder.syncJournal().getFileRecord(name, &record));
 +        QCOMPARE(record._type, ItemTypeFile);
-+        // Independent SHA-256 of byte i = (i + version offset) modulo 251.
-+        QCOMPARE(reader.readAllStandardOutput(),
-+                 scenario == u"updated"_s ? "1178ef18b3afe641a2af7ea6889e3780ffb9a74322c05628dd7ddfd433790800"
-+                                          : "a255b603e0fcf79cfeeae62680d32a48c662a57cd085925a18daaf4a26bd3cb2");
++        QCOMPARE(reader.readAllStandardOutput(), digest);
 +    }
 +};
 +
