@@ -68,10 +68,12 @@ int rangeHelper(const QByteArray &scenario)
     int status = 206;
     if (scenario == "redirect") {
         status = 307;
-        headers = QJsonArray{QJsonArray{QStringLiteral("Location"), QStringLiteral("/relocated/file")}};
+        headers = {};
+        headers.append(QJsonArray{QStringLiteral("Location"), QStringLiteral("/relocated/file")});
     } else if (scenario == "unauthorized") {
         status = 401;
-        headers = QJsonArray{QJsonArray{QStringLiteral("WWW-Authenticate"), QStringLiteral("Basic realm=\"fixture\"")}};
+        headers = {};
+        headers.append(QJsonArray{QStringLiteral("WWW-Authenticate"), QStringLiteral("Basic realm=\"fixture\"")});
     } else if (scenario == "ignored") {
         status = 200;
     } else if (scenario == "precondition") {
