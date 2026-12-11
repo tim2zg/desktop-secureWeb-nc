@@ -14,10 +14,10 @@ index 813975e2d..fa0404676 100644
  elseif(LINUX) # elseif(LINUX OR APPLE)
 diff --git a/test/testsecurewebcfapi.cpp b/test/testsecurewebcfapi.cpp
 new file mode 100644
-index 000000000..e909f3e2f
+index 000000000..6c34c2d54
 --- /dev/null
 +++ b/test/testsecurewebcfapi.cpp
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,153 @@
 +/*
 + * SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
 + * SPDX-License-Identifier: GPL-2.0-or-later
@@ -36,7 +36,8 @@ index 000000000..e909f3e2f
 +using namespace OCC;
 +using namespace Qt::StringLiterals;
 +
-+namespace {
++namespace
++{
 +constexpr qint64 fileSize = 32 * 1024 * 1024 + 123;
 +
 +// Windows prevents the registered sync provider from implicitly hydrating its
@@ -79,11 +80,12 @@ index 000000000..e909f3e2f
 +        const auto vfs = QSharedPointer<Vfs>(createVfsFromPlugin(Vfs::WindowsCfApi).release());
 +        QVERIFY(vfs);
 +        folder.switchToVfs(vfs);
-+        QVERIFY(CfApiWrapper::setPinState(folder.localPath(), PinState::OnlineOnly, CfApiWrapper::NoRecurse));
++        QVERIFY(CfApiWrapper::setPinState(QDir::toNativeSeparators(folder.localPath()), PinState::OnlineOnly, CfApiWrapper::NoRecurse));
 +        folder.remoteModifier().insert(name, fileSize);
 +        folder.remoteModifier().find(name)->etag = "revision";
 +        QVERIFY(folder.syncOnce());
 +        const auto path = folder.localPath() + name;
++        QVERIFY(QFileInfo::exists(path));
 +        QVERIFY(CfApiWrapper::isSparseFile(path));
 +        SyncJournalFileRecord record;
 +        QVERIFY(folder.syncJournal().getFileRecord(name, &record));
